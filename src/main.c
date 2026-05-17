@@ -1,0 +1,1580 @@
+#define _GNU_SOURCE
+
+#include "cmu_bridge_protocol.h"
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+
+#ifdef __linux__
+#include <linux/hidraw.h>
+#include <linux/input.h>
+#endif
+
+#ifndef HIDIOCGRAWINFO
+struct hidraw_devinfo {
+    unsigned int bustype;
+    short vendor;
+    short product;
+};
+#define HIDIOCGRAWINFO _IOR('H', 0x03, struct hidraw_devinfo)
+#endif
+
+#ifndef HIDIOCGRAWNAME
+#define HIDIOCGRAWNAME(len) _IOC(_IOC_READ, 'H', 0x04, len)
+#endif
+
+#ifndef HIDIOCGFEATURE
+#define HIDIOCGFEATURE(len) _IOC(_IOC_READ | _IOC_WRITE, 'H', 0x07, len)
+#endif
+
+#ifndef HIDIOCSFEATURE
+#define HIDIOCSFEATURE(len) _IOC(_IOC_READ | _IOC_WRITE, 'H', 0x06, len)
+#endif
+
+#ifndef EVIOCGRAB
+#define EVIOCGRAB _IOW('E', 0x90, int)
+#endif
+
+#define BUS_USB 0x03
+#define BUS_BLUETOOTH 0x05
+#define DEFAULT_HOST "192.168.0.200"
+#define DEFAULT_PORT 48055
+#define DEFAULT_VID 0x054c
+#define DEFAULT_PID 0
+#define DEFAULT_ANY_HID 0
+#define DEFAULT_BT_ADDRESS "a0:fa:9c:26:ac:d4"
+#define MAX_REPORT 4096
+#define PACED_QUEUE_CAP 32
+#define MAX_LUNA_ADDRS 8
+#define MAX_EVDEV_GRABS 16
+#define UI_W 960
+#define UI_H 540
+#define DEFAULT_AUDIO_LATENCY 0x60
+#define STOP_SNIFF_PERIOD_US 5000000ull
+
+typedef struct {
+    char host[128];
+    int port;
+    char path[96];
+    char bt_address[32];
+    unsigned int vid;
+    unsigned int pid;
+    int any_hid;
+} app_config_t;
+
+typedef struct {
+    int fd;
+    int writable;
+    int is_bluetooth;
+    uint16_t vid;
+    uint16_t pid;
+    uint16_t version;
+    uint16_t bus;
+    char path[96];
+    char serial[64];
+    char product[64];
+} hid_point_t;
+
+typedef struct {
+    uint8_t data[MAX_REPORT];
+    size_t len;
+    uint64_t enqueued_us;
+} queued_report_t;
+
+typedef struct {
+    int fd;
+    char path[64];
+} evdev_grab_t;
+
+typedef struct {
+    char state[64];
+    char host[128];
+    int port;
+    char hid_path[96];
+    char product[64];
+    char serial[64];
+    int tcp_connected;
+    int hid_open;
+    int evdev_grabs;
+    int paced_depth;
+    unsigned long input_total;
+    unsigned long output_total;
+    unsigned long input_fps;
+    unsigned long output_fps;
+    unsigned long feature_gets;
+    unsigned long feature_fails;
+    unsigned long output_fails;
+    unsigned long paced_drops;
+    unsigned long latency_patches;
+    unsigned long audio94_patches;
+    unsigned int audio_latency;
+    int audio94_override;
+    double last_input_gap_ms;
+    uint64_t last_input_us;
+    char message[160];
+} bridge_status_t;
+
+typedef struct {
+    int sock;
+    hid_point_t *hid;
+    int wake_fd;
+} input_thread_ctx_t;
+
+typedef struct {
+    char address[32];
+} stop_sniff_thread_ctx_t;
+
+static volatile sig_atomic_t g_running = 1;
+static uint32_t g_send_sequence = 0;
+static char g_stopped_addrs[MAX_LUNA_ADDRS][32];
+static int g_stopped_count = 0;
+static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_send_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_status_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bridge_status_t g_status;
+static evdev_grab_t g_evdev_grabs[MAX_EVDEV_GRABS];
+static int g_evdev_grab_count = 0;
+
+static int valid_bt_address(const char *s);
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static void log_line(const char *fmt, ...) {
+    pthread_mutex_lock(&g_log_mutex);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+static int parse_u32(const char *text, unsigned int *out) {
+    if (!text || !*text || !out) return -1;
+    char *end = NULL;
+    unsigned long value = strtoul(text, &end, 0);
+    if (end == text || *end != '\0' || value > 0xfffful) return -1;
+    *out = (unsigned int)value;
+    return 0;
+}
+
+static void load_config_file(app_config_t *cfg) {
+    const char *paths[] = {
+        "/media/developer/apps/usr/palm/applications/com.local.cmubridge/test.conf",
+        "/tmp/cmu-bridge-test.conf",
+        NULL
+    };
+    char line[256];
+    for (int i = 0; paths[i]; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        while (fgets(line, sizeof(line), f)) {
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq++ = '\0';
+            char *nl = strpbrk(eq, "\r\n");
+            if (nl) *nl = '\0';
+            if (strcmp(line, "host") == 0) snprintf(cfg->host, sizeof(cfg->host), "%s", eq);
+            else if (strcmp(line, "port") == 0) cfg->port = atoi(eq);
+            else if (strcmp(line, "path") == 0) snprintf(cfg->path, sizeof(cfg->path), "%s", eq);
+            else if (strcmp(line, "bt_address") == 0) snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", eq);
+            else if (strcmp(line, "address") == 0) snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", eq);
+            else if (strcmp(line, "vid") == 0) parse_u32(eq, &cfg->vid);
+            else if (strcmp(line, "pid") == 0) parse_u32(eq, &cfg->pid);
+            else if (strcmp(line, "any_hid") == 0) {
+                log_line("config any_hid ignored; Sony controller filtering stays enabled");
+            }
+        }
+        fclose(f);
+        return;
+    }
+}
+
+static void parse_args(app_config_t *cfg, int argc, char **argv) {
+    snprintf(cfg->host, sizeof(cfg->host), "%s", getenv("CMU_BRIDGE_HOST") ? getenv("CMU_BRIDGE_HOST") : DEFAULT_HOST);
+    cfg->port = getenv("CMU_BRIDGE_PORT") ? atoi(getenv("CMU_BRIDGE_PORT")) : DEFAULT_PORT;
+    cfg->vid = DEFAULT_VID;
+    cfg->pid = DEFAULT_PID;
+    cfg->any_hid = DEFAULT_ANY_HID;
+    snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", DEFAULT_BT_ADDRESS);
+    if (getenv("CMU_BRIDGE_HID")) snprintf(cfg->path, sizeof(cfg->path), "%s", getenv("CMU_BRIDGE_HID"));
+    if (getenv("CMU_BRIDGE_BT_ADDRESS")) snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", getenv("CMU_BRIDGE_BT_ADDRESS"));
+    if (getenv("CMU_BRIDGE_ANY_HID")) cfg->any_hid = atoi(getenv("CMU_BRIDGE_ANY_HID")) != 0;
+    load_config_file(cfg);
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) snprintf(cfg->host, sizeof(cfg->host), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) cfg->port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--path") == 0 && i + 1 < argc) snprintf(cfg->path, sizeof(cfg->path), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--bt-address") == 0 && i + 1 < argc) snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--vid") == 0 && i + 1 < argc) parse_u32(argv[++i], &cfg->vid);
+        else if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) parse_u32(argv[++i], &cfg->pid);
+        else if (strcmp(argv[i], "--any-hid") == 0) cfg->any_hid = 1;
+        else if (argv[i][0] != '-' && cfg->host[0] == '\0') snprintf(cfg->host, sizeof(cfg->host), "%s", argv[i]);
+    }
+    if (cfg->port <= 0 || cfg->port > 65535) cfg->port = DEFAULT_PORT;
+    if (!valid_bt_address(cfg->bt_address)) cfg->bt_address[0] = '\0';
+}
+
+static int read_text_file(const char *path, char *buf, size_t len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, len - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return 0;
+}
+
+static void trim_line(char *s) {
+    char *nl = s ? strpbrk(s, "\r\n") : NULL;
+    if (nl) *nl = '\0';
+}
+
+static void status_set_state(const char *state, const char *message) {
+    pthread_mutex_lock(&g_status_mutex);
+    if (state) snprintf(g_status.state, sizeof(g_status.state), "%s", state);
+    if (message) snprintf(g_status.message, sizeof(g_status.message), "%s", message);
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_set_config(const app_config_t *cfg) {
+    pthread_mutex_lock(&g_status_mutex);
+    snprintf(g_status.host, sizeof(g_status.host), "%s", cfg->host);
+    g_status.port = cfg->port;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_set_hid(const hid_point_t *hid) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.hid_open = hid && hid->fd >= 0;
+    if (hid) {
+        snprintf(g_status.hid_path, sizeof(g_status.hid_path), "%s", hid->path);
+        snprintf(g_status.product, sizeof(g_status.product), "%s", hid->product);
+        snprintf(g_status.serial, sizeof(g_status.serial), "%s", hid->serial);
+    }
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_set_tcp(int connected) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.tcp_connected = connected;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_note_input(double gap_ms) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.input_total++;
+    g_status.last_input_gap_ms = gap_ms;
+    g_status.last_input_us = now_us();
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static unsigned long status_input_total(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    unsigned long value = g_status.input_total;
+    pthread_mutex_unlock(&g_status_mutex);
+    return value;
+}
+
+static void status_set_counters(
+    unsigned long output_total,
+    unsigned long input_fps,
+    unsigned long output_fps,
+    int paced_depth,
+    unsigned long feature_gets,
+    unsigned long feature_fails,
+    unsigned long output_fails,
+    unsigned long paced_drops) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.output_total = output_total;
+    g_status.input_fps = input_fps;
+    g_status.output_fps = output_fps;
+    g_status.paced_depth = paced_depth;
+    g_status.feature_gets = feature_gets;
+    g_status.feature_fails = feature_fails;
+    g_status.output_fails = output_fails;
+    g_status.paced_drops = paced_drops;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static unsigned int audio_latency_get(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    unsigned int value = g_status.audio_latency;
+    pthread_mutex_unlock(&g_status_mutex);
+    return value;
+}
+
+static void audio_latency_adjust(int delta) {
+    pthread_mutex_lock(&g_status_mutex);
+    int value = (int)g_status.audio_latency + delta;
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    g_status.audio_latency = (unsigned int)value;
+    snprintf(g_status.message, sizeof(g_status.message), "Audio latency 0x%02x", g_status.audio_latency);
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_note_latency_patch(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.latency_patches++;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static int audio94_override_get(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    int value = g_status.audio94_override;
+    pthread_mutex_unlock(&g_status_mutex);
+    return value;
+}
+
+static void audio94_override_toggle(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.audio94_override = !g_status.audio94_override;
+    snprintf(g_status.message, sizeof(g_status.message),
+             "0x95->0x94 %s", g_status.audio94_override ? "on" : "off");
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_note_audio94_patch(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.audio94_patches++;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_set_evdev_grabs(int count) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.evdev_grabs = count;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_snapshot(bridge_status_t *out) {
+    pthread_mutex_lock(&g_status_mutex);
+    *out = g_status;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static int valid_bt_address(const char *s) {
+    if (!s || strlen(s) != 17) return 0;
+    for (int i = 0; i < 17; i++) {
+        if ((i + 1) % 3 == 0) {
+            if (s[i] != ':') return 0;
+        } else if (!((s[i] >= '0' && s[i] <= '9') ||
+                     (s[i] >= 'a' && s[i] <= 'f') ||
+                     (s[i] >= 'A' && s[i] <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int transport_from_sysfs(const char *hidraw_name) {
+    char path[160];
+    char uevent[512] = {0};
+    snprintf(path, sizeof(path), "/sys/class/hidraw/%s/device/uevent", hidraw_name);
+    if (read_text_file(path, uevent, sizeof(uevent)) != 0) return 0;
+    char *hid_id = strstr(uevent, "HID_ID=");
+    if (!hid_id) return 0;
+    if (strncmp(hid_id + 7, "0003", 4) == 0) return BUS_USB;
+    if (strncmp(hid_id + 7, "0005", 4) == 0) return BUS_BLUETOOTH;
+    return 0;
+}
+
+static void address_from_sysfs(const char *hidraw_name, char *out, size_t out_len) {
+    char path[160];
+    char uevent[512] = {0};
+    out[0] = '\0';
+    snprintf(path, sizeof(path), "/sys/class/hidraw/%s/device/uevent", hidraw_name);
+    if (read_text_file(path, uevent, sizeof(uevent)) != 0) return;
+    char *uniq = strstr(uevent, "HID_UNIQ=");
+    if (!uniq) return;
+    uniq += 9;
+    trim_line(uniq);
+    if (valid_bt_address(uniq)) snprintf(out, out_len, "%s", uniq);
+}
+
+static int sony_controller_product(unsigned int product) {
+    return product == 0x05c4 || product == 0x09cc ||
+           product == 0x0ba0 || product == 0x0ce6 ||
+           product == 0x0df2 || product == 0x0e5f;
+}
+
+static int sysfs_event_matches_sony_controller(const char *event_name) {
+    char path[160];
+    char text[512] = {0};
+    snprintf(path, sizeof(path), "/sys/class/input/%s/device/uevent", event_name);
+    if (read_text_file(path, text, sizeof(text)) != 0) return 0;
+    if (!strstr(text, "054C") && !strstr(text, "054c")) return 0;
+    return strstr(text, "05C4") || strstr(text, "05c4") ||
+           strstr(text, "09CC") || strstr(text, "09cc") ||
+           strstr(text, "0BA0") || strstr(text, "0ba0") ||
+           strstr(text, "0CE6") || strstr(text, "0ce6") ||
+           strstr(text, "0DF2") || strstr(text, "0df2") ||
+           strstr(text, "0E5F") || strstr(text, "0e5f");
+}
+
+static void grab_ds5_evdev(void) {
+    if (g_evdev_grab_count > 0) return;
+
+    DIR *dir = opendir("/dev/input");
+    if (!dir) {
+        log_line("evdev grab skipped: /dev/input unavailable errno=%d", errno);
+        status_set_evdev_grabs(0);
+        return;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "event", 5) != 0) continue;
+
+        char name_path[160];
+        char name[256] = {0};
+        snprintf(name_path, sizeof(name_path), "/sys/class/input/%s/device/name", ent->d_name);
+        (void)read_text_file(name_path, name, sizeof(name));
+        trim_line(name);
+
+        if (!strstr(name, "DualSense") &&
+            !strstr(name, "Wireless Controller") &&
+            !sysfs_event_matches_sony_controller(ent->d_name)) {
+            continue;
+        }
+
+        char dev_path[64];
+        snprintf(dev_path, sizeof(dev_path), "/dev/input/%s", ent->d_name);
+        int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) {
+            log_line("evdev grab open failed path=%s errno=%d", dev_path, errno);
+            continue;
+        }
+        if (ioctl(fd, EVIOCGRAB, 1) == 0 && g_evdev_grab_count < MAX_EVDEV_GRABS) {
+            snprintf(g_evdev_grabs[g_evdev_grab_count].path,
+                     sizeof(g_evdev_grabs[g_evdev_grab_count].path),
+                     "%s", dev_path);
+            g_evdev_grabs[g_evdev_grab_count].fd = fd;
+            g_evdev_grab_count++;
+            log_line("evdev grabbed path=%s name=%s", dev_path, name[0] ? name : "-");
+            continue;
+        }
+        log_line("evdev grab failed path=%s errno=%d", dev_path, errno);
+        close(fd);
+    }
+    closedir(dir);
+    status_set_evdev_grabs(g_evdev_grab_count);
+}
+
+static void release_evdev_grabs(void) {
+    for (int i = 0; i < g_evdev_grab_count; i++) {
+        if (g_evdev_grabs[i].fd >= 0) {
+            ioctl(g_evdev_grabs[i].fd, EVIOCGRAB, 0);
+            close(g_evdev_grabs[i].fd);
+            log_line("evdev released path=%s", g_evdev_grabs[i].path);
+            g_evdev_grabs[i].fd = -1;
+        }
+    }
+    g_evdev_grab_count = 0;
+    status_set_evdev_grabs(0);
+}
+
+static int append_output(char *out, size_t out_len, const char *text) {
+    size_t used = strlen(out);
+    if (used >= out_len - 1) return 0;
+    snprintf(out + used, out_len - used, "%s", text);
+    return 1;
+}
+
+static int run_command_capture(const char *cmd, char *out, size_t out_len) {
+    if (!out || out_len == 0) return -1;
+    out[0] = '\0';
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    char buf[256];
+    while (fgets(buf, sizeof(buf), fp)) {
+        append_output(out, out_len, buf);
+    }
+    return pclose(fp);
+}
+
+static int quoted_value_from_key(const char *key_pos, char *out, size_t out_len) {
+    const char *p = strchr(key_pos, ':');
+    if (!p) return 0;
+    p = strchr(p, '"');
+    if (!p) return 0;
+    p++;
+    const char *end = strchr(p, '"');
+    if (!end) return 0;
+    size_t n = (size_t)(end - p);
+    if (n >= out_len) n = out_len - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return 1;
+}
+
+static int looks_like_connected_dualsense(const char *start) {
+    char buf[1601];
+    size_t len = strlen(start);
+    if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
+    memcpy(buf, start, len);
+    buf[len] = '\0';
+    if (!strstr(buf, "\"typeOfDevice\": \"bredr\"") &&
+        !strstr(buf, "\"typeOfDevice\":\"bredr\"")) {
+        return 0;
+    }
+    if (!strstr(buf, "\"hid\"") && !strstr(buf, "\"HID\"")) {
+        return 0;
+    }
+    return 1;
+}
+
+static int nearest_address_in_window(const char *window, size_t name_offset, char *out, size_t out_len) {
+    const char *scan = window;
+    size_t best_dist = (size_t)-1;
+    char best[32] = {0};
+
+    while ((scan = strstr(scan, "\"address\"")) != NULL) {
+        char candidate[32];
+        if (quoted_value_from_key(scan, candidate, sizeof(candidate)) &&
+            valid_bt_address(candidate)) {
+            size_t pos = (size_t)(scan - window);
+            size_t dist = pos > name_offset ? pos - name_offset : name_offset - pos;
+            if (dist < best_dist) {
+                best_dist = dist;
+                snprintf(best, sizeof(best), "%s", candidate);
+            }
+        }
+        scan += 9;
+    }
+
+    if (!best[0]) return 0;
+    snprintf(out, out_len, "%s", best);
+    return 1;
+}
+
+static int dualsense_address_near_name(const char *payload, const char *name_pos,
+                                       char *out, size_t out_len) {
+    const char *start = name_pos;
+    const char *end = name_pos;
+    size_t back = 0;
+    size_t forward = 0;
+    char window[8193];
+
+    while (start > payload && back++ < 4096) start--;
+    while (*end && forward++ < 4096) end++;
+
+    size_t len = (size_t)(end - start);
+    if (len > sizeof(window) - 1) len = sizeof(window) - 1;
+    memcpy(window, start, len);
+    window[len] = '\0';
+
+    if (!looks_like_connected_dualsense(window)) {
+        log_line("hid device/getStatus DualSense window missing bredr/hid marker");
+    }
+
+    return nearest_address_in_window(window, (size_t)(name_pos - start), out, out_len);
+}
+
+static int address_already_stopped(const char *address) {
+    for (int i = 0; i < g_stopped_count; i++) {
+        if (strcmp(g_stopped_addrs[i], address) == 0) return 1;
+    }
+    return 0;
+}
+
+static void remember_stopped_address(const char *address) {
+    if (address_already_stopped(address)) return;
+    if (g_stopped_count >= MAX_LUNA_ADDRS) return;
+    snprintf(g_stopped_addrs[g_stopped_count++], sizeof(g_stopped_addrs[0]), "%s", address);
+}
+
+static int stop_sniff_call(const char *address, int remember, int log_success) {
+    if (!valid_bt_address(address)) return -1;
+    char cmd[256];
+    char output[1024];
+    snprintf(cmd, sizeof(cmd),
+             "luna-send-pub -n 1 -f "
+             "luna://com.webos.service.bluetooth2/device/internal/stopSniff "
+             "'{\"address\":\"%s\"}' 2>&1",
+             address);
+    int rc = run_command_capture(cmd, output, sizeof(output));
+    if (rc == 0 && strstr(output, "\"returnValue\": true")) {
+        if (remember) remember_stopped_address(address);
+        if (log_success) {
+            log_line("hid stopSniff address=%s rc=%d output=%.700s", address, rc, output);
+        }
+        return 0;
+    }
+    log_line("hid stopSniff issue address=%s rc=%d output=%.700s", address, rc, output);
+    return -1;
+}
+
+static int stop_sniff(const char *address) {
+    if (!valid_bt_address(address)) return -1;
+    if (address_already_stopped(address)) return 0;
+    return stop_sniff_call(address, 1, 1);
+}
+
+static int stop_sniff_periodic(const char *address) {
+    return stop_sniff_call(address, 0, 0);
+}
+
+static void *stop_sniff_thread_main(void *arg) {
+    stop_sniff_thread_ctx_t *ctx = (stop_sniff_thread_ctx_t *)arg;
+    while (g_running) {
+        (void)stop_sniff_periodic(ctx->address);
+        for (uint64_t slept = 0; slept < STOP_SNIFF_PERIOD_US && g_running; slept += 100000ull) {
+            usleep(100000);
+        }
+    }
+    return NULL;
+}
+
+static int luna_get_dualsense_addresses(char addrs[][32], int max_addrs) {
+    static char payload[65536];
+    int count = 0;
+    int rc = run_command_capture(
+        "luna-send-pub -n 1 -f "
+        "luna://com.webos.service.bluetooth2/device/getStatus '{}' 2>&1",
+        payload, sizeof(payload));
+    log_line("hid device/getStatus rc=%d payload=%.1000s", rc, payload);
+
+    const char *p = payload;
+    while (count < max_addrs) {
+        const char *spaced = strstr(p, "\"name\": \"DualSense Wireless Controller\"");
+        const char *compact = strstr(p, "\"name\":\"DualSense Wireless Controller\"");
+        if (!spaced && !compact) break;
+        if (!spaced) p = compact;
+        else if (!compact) p = spaced;
+        else p = spaced < compact ? spaced : compact;
+
+        char address[32];
+        if (!dualsense_address_near_name(payload, p, address, sizeof(address)) ||
+            !valid_bt_address(address)) {
+            p += 10;
+            continue;
+        }
+
+        int dup = 0;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(addrs[i], address) == 0) dup = 1;
+        }
+        if (!dup) {
+            snprintf(addrs[count++], 32, "%s", address);
+            log_line("hid device/getStatus DualSense address=%s", address);
+        }
+        p += 10;
+    }
+    log_line("hid device/getStatus DualSense addresses=%d", count);
+    return count;
+}
+
+static void stop_sniff_for_luna_dualsense(void) {
+    char addrs[MAX_LUNA_ADDRS][32];
+    int count = luna_get_dualsense_addresses(addrs, MAX_LUNA_ADDRS);
+    for (int i = 0; i < count; i++) {
+        (void)stop_sniff(addrs[i]);
+    }
+}
+
+static void request_full_bt_mode(int fd) {
+    uint8_t feature[64];
+    memset(feature, 0, sizeof(feature));
+    feature[0] = 0x05;
+    if (ioctl(fd, HIDIOCGFEATURE(sizeof(feature)), feature) < 0) {
+        log_line("hid feature 0x05 request failed errno=%d", errno);
+    } else {
+        log_line("hid feature 0x05 requested");
+    }
+}
+
+static int open_hid_path(const char *path, const char *hidraw_name, const app_config_t *cfg, hid_point_t *out) {
+    struct hidraw_devinfo info;
+    memset(&info, 0, sizeof(info));
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+    int writable = fd >= 0;
+    if (fd < 0) fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (ioctl(fd, HIDIOCGRAWINFO, &info) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    unsigned int vid = (unsigned short)info.vendor;
+    unsigned int pid = (unsigned short)info.product;
+    int transport = transport_from_sysfs(hidraw_name);
+    if (transport == 0) transport = (int)info.bustype;
+
+    if (vid == 0x005d) {
+        close(fd);
+        return -1;
+    }
+    if (cfg->vid && vid != cfg->vid) {
+        close(fd);
+        return -1;
+    }
+    if (cfg->pid && pid != cfg->pid) {
+        close(fd);
+        return -1;
+    }
+    if (!cfg->any_hid && cfg->vid == 0 && vid != 0x054c) {
+        close(fd);
+        return -1;
+    }
+    if (!cfg->any_hid && cfg->pid == 0 && vid == 0x054c && !sony_controller_product(pid)) {
+        close(fd);
+        return -1;
+    }
+    if (transport != BUS_BLUETOOTH || !writable) {
+        close(fd);
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->fd = fd;
+    out->writable = writable;
+    out->is_bluetooth = transport == BUS_BLUETOOTH;
+    out->vid = (uint16_t)vid;
+    out->pid = (uint16_t)pid;
+    out->version = 0;
+    out->bus = (uint16_t)transport;
+    snprintf(out->path, sizeof(out->path), "%s", path);
+    address_from_sysfs(hidraw_name, out->serial, sizeof(out->serial));
+    if (!out->serial[0] && valid_bt_address(cfg->bt_address)) {
+        snprintf(out->serial, sizeof(out->serial), "%s", cfg->bt_address);
+    }
+    if (ioctl(fd, HIDIOCGRAWNAME(sizeof(out->product)), out->product) < 0 || out->product[0] == '\0') {
+        snprintf(out->product, sizeof(out->product), "hidraw");
+    }
+    (void)stop_sniff(out->serial);
+    request_full_bt_mode(fd);
+    return 0;
+}
+
+static int open_hid(const app_config_t *cfg, hid_point_t *out) {
+    if (valid_bt_address(cfg->bt_address)) {
+        (void)stop_sniff(cfg->bt_address);
+    }
+
+    if (cfg->path[0]) {
+        const char *name = strrchr(cfg->path, '/');
+        name = name ? name + 1 : cfg->path;
+        return open_hid_path(cfg->path, name, cfg, out);
+    }
+
+    stop_sniff_for_luna_dualsense();
+    DIR *dir = opendir("/dev");
+    if (!dir) return -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "hidraw", 6) != 0) continue;
+        char path[96];
+        snprintf(path, sizeof(path), "/dev/%s", ent->d_name);
+        if (open_hid_path(path, ent->d_name, cfg, out) == 0) {
+            closedir(dir);
+            return 0;
+        }
+    }
+    closedir(dir);
+    return -1;
+}
+
+static int connect_tcp(const char *host, int port) {
+    char port_text[16];
+    struct addrinfo hints;
+    struct addrinfo *result = NULL;
+    snprintf(port_text, sizeof(port_text), "%d", port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo(host, port_text, &hints, &result) != 0) return -1;
+    int fd = -1;
+    for (struct addrinfo *rp = result; rp; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(result);
+    if (fd >= 0) {
+        int yes = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    }
+    return fd;
+}
+
+static int send_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int recv_all(int fd, void *data, size_t len) {
+    uint8_t *p = (uint8_t *)data;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int send_msg(int fd, uint16_t type, uint32_t flags, uint32_t request_id, const void *payload, size_t len) {
+    cmub_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic = CMUB_MAGIC;
+    h.version = CMUB_VERSION;
+    h.type = type;
+    h.flags = flags;
+    h.timestamp_us = now_us();
+    h.request_id = request_id;
+    h.payload_len = (uint32_t)len;
+    pthread_mutex_lock(&g_send_mutex);
+    h.sequence = ++g_send_sequence;
+    int rc = 0;
+    if (send_all(fd, &h, sizeof(h)) != 0) rc = -1;
+    else if (len && send_all(fd, payload, len) != 0) rc = -1;
+    pthread_mutex_unlock(&g_send_mutex);
+    return rc;
+}
+
+static int recv_msg(int fd, cmub_header_t *h, uint8_t **payload) {
+    *payload = NULL;
+    if (recv_all(fd, h, sizeof(*h)) != 0) return -1;
+    if (h->magic != CMUB_MAGIC || h->version != CMUB_VERSION || h->payload_len > CMUB_MAX_PAYLOAD) return -1;
+    if (h->payload_len) {
+        *payload = (uint8_t *)malloc(h->payload_len);
+        if (!*payload) return -1;
+        if (recv_all(fd, *payload, h->payload_len) != 0) {
+            free(*payload);
+            *payload = NULL;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t crc32_step(uint32_t crc, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+static void sign_ds5_hid_output(uint8_t *data, size_t len) {
+    if (!data || len < 8) return;
+    uint8_t seed = 0xa2;
+    uint32_t crc = crc32_step(0xffffffffu, &seed, 1);
+    crc = ~crc32_step(crc, data, len - 4);
+    data[len - 4] = (uint8_t)(crc & 0xffu);
+    data[len - 3] = (uint8_t)((crc >> 8) & 0xffu);
+    data[len - 2] = (uint8_t)((crc >> 16) & 0xffu);
+    data[len - 1] = (uint8_t)((crc >> 24) & 0xffu);
+}
+
+static int apply_audio_latency_override(uint8_t *data, size_t len) {
+    if (!data || len < 12 || data[0] != 0x36) return 0;
+    size_t pos = 2;
+    size_t limit = len - 4;
+    while (pos + 2 <= limit) {
+        uint8_t block_id = data[pos];
+        size_t payload_len = data[pos + 1];
+        size_t block_len = payload_len + 2;
+        if (block_id == 0 && payload_len == 0) break;
+        if (block_len > limit - pos) break;
+        if (block_id == 0x91 && payload_len >= 6) {
+            uint8_t latency = (uint8_t)audio_latency_get();
+            for (size_t i = 3; i <= 7; i++) {
+                data[pos + i] = latency;
+            }
+            sign_ds5_hid_output(data, len);
+            status_note_latency_patch();
+            return 1;
+        }
+        pos += block_len;
+    }
+    return 0;
+}
+
+static int apply_audio94_override(uint8_t *data, size_t len) {
+    if (!audio94_override_get() || !data || len < 12 || data[0] != 0x36) return 0;
+    size_t pos = 2;
+    size_t limit = len - 4;
+    int patched = 0;
+    while (pos + 2 <= limit) {
+        uint8_t block_id = data[pos];
+        size_t payload_len = data[pos + 1];
+        size_t block_len = payload_len + 2;
+        if (block_id == 0 && payload_len == 0) break;
+        if (block_len > limit - pos) break;
+        if (block_id == 0x95) {
+            data[pos] = 0x94;
+            patched = 1;
+        }
+        pos += block_len;
+    }
+    if (patched) {
+        sign_ds5_hid_output(data, len);
+        status_note_audio94_patch();
+    }
+    return patched;
+}
+
+static void *input_thread_main(void *arg) {
+    input_thread_ctx_t *ctx = (input_thread_ctx_t *)arg;
+    uint64_t last_input_us = 0;
+    uint8_t last_report[MAX_REPORT];
+    size_t last_report_len = 0;
+    int have_last_report = 0;
+
+    while (g_running) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0].fd = ctx->hid->fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (ctx->wake_fd >= 0) {
+            pfds[1].fd = ctx->wake_fd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            log_line("input poll failed errno=%d", errno);
+            g_running = 0;
+            break;
+        }
+        if (nfds > 1 && (pfds[1].revents & POLLIN)) break;
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            log_line("input hid poll issue revents=0x%x", pfds[0].revents);
+            g_running = 0;
+            break;
+        }
+        if (!(pfds[0].revents & POLLIN)) continue;
+
+        for (;;) {
+            uint8_t buf[MAX_REPORT];
+            ssize_t n = read(ctx->hid->fd, buf, sizeof(buf));
+            if (n > 0) {
+                uint64_t now = now_us();
+                double gap_ms = 0.0;
+                if (last_input_us != 0) {
+                    gap_ms = (double)(now - last_input_us) / 1000.0;
+                }
+                last_input_us = now;
+
+                if (have_last_report &&
+                    last_report_len == (size_t)n &&
+                    memcmp(last_report, buf, (size_t)n) == 0) {
+                    continue;
+                }
+                memcpy(last_report, buf, (size_t)n);
+                last_report_len = (size_t)n;
+                have_last_report = 1;
+
+                if (send_msg(ctx->sock, CMUB_MSG_INPUT_REPORT, CMUB_FLAG_OK, 0, buf, (size_t)n) != 0) {
+                    log_line("input send failed");
+                    g_running = 0;
+                    break;
+                }
+                status_note_input(gap_ms);
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            if (n < 0) log_line("hid read failed errno=%d", errno);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int hid_write_report(hid_point_t *hid, uint8_t *data, size_t len) {
+    if (!hid || hid->fd < 0 || !data || len == 0) return -1;
+    (void)apply_audio_latency_override(data, len);
+    (void)apply_audio94_override(data, len);
+    ssize_t n = write(hid->fd, data, len);
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+static int should_pace(const cmub_host_config_t *cfg, const cmub_header_t *h, const uint8_t *payload, size_t len) {
+    if ((h->flags & CMUB_FLAG_PACED) != 0) return 1;
+    if (!payload || len == 0) return 0;
+    for (int i = 0; i < cfg->paced_report_count && i < 16; i++) {
+        if (payload[0] == cfg->paced_report_ids[i]) return 1;
+    }
+    return 0;
+}
+
+static void queue_paced(queued_report_t *q, int *head, int *count, const uint8_t *data, size_t len, unsigned long *drops) {
+    if (len > MAX_REPORT) {
+        (*drops)++;
+        return;
+    }
+    if (*count >= PACED_QUEUE_CAP) {
+        *head = (*head + 1) % PACED_QUEUE_CAP;
+        (*count)--;
+        (*drops)++;
+    }
+    int idx = (*head + *count) % PACED_QUEUE_CAP;
+    memcpy(q[idx].data, data, len);
+    q[idx].len = len;
+    q[idx].enqueued_us = now_us();
+    (*count)++;
+}
+
+static void drain_paced(hid_point_t *hid, queued_report_t *q, int *head, int *count,
+                        uint64_t *next_us, uint32_t pace_us, unsigned long *writes, unsigned long *fails) {
+    uint64_t now = now_us();
+    if (*count <= 0) {
+        *next_us = 0;
+        return;
+    }
+    if (*next_us == 0) *next_us = now;
+    while (*count > 0 && now >= *next_us) {
+        queued_report_t *r = &q[*head];
+        if (hid_write_report(hid, r->data, r->len) == 0) (*writes)++;
+        else (*fails)++;
+        *head = (*head + 1) % PACED_QUEUE_CAP;
+        (*count)--;
+        if (pace_us == 0) pace_us = 10667;
+        *next_us += pace_us;
+        if (*next_us + pace_us < now) *next_us = now + pace_us;
+        now = now_us();
+    }
+    if (*count <= 0) *next_us = 0;
+}
+
+static void redirect_stderr(void) {
+    const char *paths[] = {
+        "/tmp/cmu-bridge-test.log",
+        "/media/developer/apps/usr/palm/applications/com.local.cmubridge/log.txt",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        if (freopen(paths[i], "w", stderr)) {
+            setvbuf(stderr, NULL, _IONBF, 0);
+            log_line("CMU Bridge Test log started");
+            return;
+        }
+    }
+}
+
+static int find_asset(const char *name, char *out, size_t out_len) {
+    char exe[512];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n < 0) return -1;
+    exe[n] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (slash) *slash = '\0';
+
+    const char *patterns[] = {
+        "%s/../assets/%s",
+        "%s/../../assets/%s",
+        "%s/%s",
+        NULL
+    };
+    for (int i = 0; patterns[i]; i++) {
+        snprintf(out, out_len, patterns[i], exe, name);
+        FILE *f = fopen(out, "rb");
+        if (f) {
+            fclose(f);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void ui_text(SDL_Renderer *r, TTF_Font *font, const char *text, int x, int y, SDL_Color color) {
+    if (!r || !font || !text) return;
+    SDL_Surface *surface = TTF_RenderUTF8_Blended(font, text, color);
+    if (!surface) return;
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(r, surface);
+    if (texture) {
+        SDL_Rect dst = {x, y, surface->w, surface->h};
+        SDL_RenderCopy(r, texture, NULL, &dst);
+        SDL_DestroyTexture(texture);
+    }
+    SDL_FreeSurface(surface);
+}
+
+static void ui_status_line(SDL_Renderer *r, TTF_Font *font, int y, const char *label, const char *value) {
+    ui_text(r, font, label, 40, y, (SDL_Color){150, 166, 176, 255});
+    ui_text(r, font, value, 220, y, (SDL_Color){236, 242, 245, 255});
+}
+
+static void *ui_thread_main(void *arg) {
+    (void)arg;
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
+        log_line("SDL_Init failed: %s", SDL_GetError());
+        return NULL;
+    }
+    if (TTF_Init() != 0) {
+        log_line("TTF_Init failed: %s", TTF_GetError());
+        SDL_Quit();
+        return NULL;
+    }
+
+    SDL_Window *win = SDL_CreateWindow("CMU Bridge Test",
+                                       SDL_WINDOWPOS_CENTERED,
+                                       SDL_WINDOWPOS_CENTERED,
+                                       UI_W,
+                                       UI_H,
+                                       SDL_WINDOW_SHOWN);
+    SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC) : NULL;
+    if (!ren && win) {
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!win || !ren) {
+        log_line("SDL window/renderer failed: %s", SDL_GetError());
+        if (ren) SDL_DestroyRenderer(ren);
+        if (win) SDL_DestroyWindow(win);
+        TTF_Quit();
+        SDL_Quit();
+        return NULL;
+    }
+
+    char font_path[1024];
+    if (find_asset("font.ttf", font_path, sizeof(font_path)) != 0) {
+        snprintf(font_path, sizeof(font_path), "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    }
+    TTF_Font *title_font = TTF_OpenFont(font_path, 28);
+    TTF_Font *font = TTF_OpenFont(font_path, 18);
+    if (!title_font || !font) {
+        log_line("TTF_OpenFont failed path=%s error=%s", font_path, TTF_GetError());
+    }
+
+    while (g_running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) g_running = 0;
+            if (ev.type == SDL_KEYDOWN &&
+                (ev.key.keysym.sym == SDLK_ESCAPE || ev.key.keysym.sym == SDLK_q)) {
+                g_running = 0;
+            }
+            if (ev.type == SDL_KEYDOWN &&
+                (ev.key.keysym.sym == SDLK_MINUS || ev.key.keysym.sym == SDLK_KP_MINUS ||
+                 ev.key.keysym.sym == SDLK_LEFT)) {
+                audio_latency_adjust(-0x10);
+            }
+            if (ev.type == SDL_KEYDOWN &&
+                (ev.key.keysym.sym == SDLK_PLUS || ev.key.keysym.sym == SDLK_EQUALS ||
+                 ev.key.keysym.sym == SDLK_KP_PLUS || ev.key.keysym.sym == SDLK_RIGHT)) {
+                audio_latency_adjust(0x10);
+            }
+            if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_a) {
+                audio94_override_toggle();
+            }
+            if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                int x = ev.button.x;
+                int y = ev.button.y;
+                if (y >= 360 && y <= 402) {
+                    if (x >= 520 && x <= 572) audio_latency_adjust(-0x10);
+                    if (x >= 584 && x <= 636) audio_latency_adjust(0x10);
+                }
+                if (y >= 404 && y <= 440 && x >= 220 && x <= 476) {
+                    audio94_override_toggle();
+                }
+            }
+        }
+
+        bridge_status_t st;
+        status_snapshot(&st);
+
+        SDL_SetRenderDrawColor(ren, 17, 22, 26, 255);
+        SDL_RenderClear(ren);
+        SDL_SetRenderDrawColor(ren, st.tcp_connected ? 52 : 90, st.tcp_connected ? 128 : 54, st.tcp_connected ? 84 : 54, 255);
+        SDL_Rect top = {0, 0, UI_W, 64};
+        SDL_RenderFillRect(ren, &top);
+        ui_text(ren, title_font, "CMU Bridge Test", 32, 16, (SDL_Color){245, 248, 250, 255});
+
+        char line[256];
+        snprintf(line, sizeof(line), "%s", st.state[0] ? st.state : "starting");
+        ui_status_line(ren, font, 88, "State", line);
+        snprintf(line, sizeof(line), "%s:%d", st.host[0] ? st.host : "-", st.port);
+        ui_status_line(ren, font, 122, "Windows", line);
+        snprintf(line, sizeof(line), "%s", st.product[0] ? st.product : "-");
+        ui_status_line(ren, font, 156, "Controller", line);
+        snprintf(line, sizeof(line), "%s  %s", st.serial[0] ? st.serial : "-", st.hid_path[0] ? st.hid_path : "-");
+        ui_status_line(ren, font, 190, "HID", line);
+        snprintf(line, sizeof(line), "grabbed=%d", st.evdev_grabs);
+        ui_status_line(ren, font, 224, "webOS input", line);
+        snprintf(line, sizeof(line), "input=%lu/s output=%lu/s paced=%d", st.input_fps, st.output_fps, st.paced_depth);
+        ui_status_line(ren, font, 258, "Rates", line);
+        snprintf(line, sizeof(line), "last gap=%.3f ms age=%.1f ms total=%lu",
+                 st.last_input_gap_ms,
+                 st.last_input_us ? (double)(now_us() - st.last_input_us) / 1000.0 : 0.0,
+                 st.input_total);
+        ui_status_line(ren, font, 292, "Input", line);
+        snprintf(line, sizeof(line), "features=%lu fails=%lu output_fails=%lu drops=%lu",
+                 st.feature_gets, st.feature_fails, st.output_fails, st.paced_drops);
+        ui_status_line(ren, font, 326, "Issues", line);
+        snprintf(line, sizeof(line), "0x%02x  patched=%lu", st.audio_latency, st.latency_patches);
+        ui_status_line(ren, font, 360, "Latency", line);
+        SDL_SetRenderDrawColor(ren, 44, 54, 62, 255);
+        SDL_Rect minus = {520, 360, 52, 36};
+        SDL_Rect plus = {584, 360, 52, 36};
+        SDL_RenderFillRect(ren, &minus);
+        SDL_RenderFillRect(ren, &plus);
+        ui_text(ren, title_font, "-", 539, 360, (SDL_Color){245, 248, 250, 255});
+        ui_text(ren, title_font, "+", 602, 360, (SDL_Color){245, 248, 250, 255});
+        snprintf(line, sizeof(line), "%s  patched=%lu", st.audio94_override ? "on" : "off", st.audio94_patches);
+        ui_status_line(ren, font, 404, "0x95->0x94", line);
+        SDL_SetRenderDrawColor(ren, st.audio94_override ? 52 : 44, st.audio94_override ? 128 : 54, st.audio94_override ? 84 : 62, 255);
+        SDL_Rect audio94 = {520, 404, 52, 36};
+        SDL_RenderFillRect(ren, &audio94);
+        ui_text(ren, font, st.audio94_override ? "on" : "off", 532, 412, (SDL_Color){245, 248, 250, 255});
+        ui_status_line(ren, font, 456, "Message", st.message[0] ? st.message : "-");
+
+        SDL_RenderPresent(ren);
+        SDL_Delay(100);
+    }
+
+    if (title_font) TTF_CloseFont(title_font);
+    if (font) TTF_CloseFont(font);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    TTF_Quit();
+    SDL_Quit();
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    app_config_t cfg;
+    hid_point_t hid;
+    cmub_host_config_t host_cfg;
+    queued_report_t paced_q[PACED_QUEUE_CAP];
+    int paced_head = 0;
+    int paced_count = 0;
+    uint64_t next_paced_us = 0;
+    uint64_t last_status_us = now_us();
+    unsigned long output_writes = 0, output_fails = 0;
+    unsigned long feature_gets = 0, feature_fails = 0, paced_drops = 0;
+    unsigned long last_input = 0, last_output = 0;
+    pthread_t ui_thread;
+    pthread_t input_thread;
+    pthread_t stop_sniff_thread;
+    stop_sniff_thread_ctx_t stop_sniff_ctx;
+    int ui_thread_started = 0;
+    int input_thread_started = 0;
+    int stop_sniff_thread_started = 0;
+    int input_wake_pipe[2] = {-1, -1};
+
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&hid, 0, sizeof(hid));
+    memset(&host_cfg, 0, sizeof(host_cfg));
+    memset(&stop_sniff_ctx, 0, sizeof(stop_sniff_ctx));
+    memset(&g_status, 0, sizeof(g_status));
+    hid.fd = -1;
+    g_status.audio_latency = DEFAULT_AUDIO_LATENCY;
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    redirect_stderr();
+    parse_args(&cfg, argc, argv);
+    status_set_config(&cfg);
+    status_set_state("starting", "Opening controller");
+    if (pthread_create(&ui_thread, NULL, ui_thread_main, NULL) == 0) {
+        ui_thread_started = 1;
+    } else {
+        log_line("ui thread start failed errno=%d", errno);
+    }
+
+    log_line("config host=%s port=%d path=%s bt_address=%s vid=0x%04x pid=0x%04x any_hid=%d",
+             cfg.host, cfg.port, cfg.path, cfg.bt_address, cfg.vid, cfg.pid, cfg.any_hid);
+
+    if (open_hid(&cfg, &hid) != 0) {
+        status_set_state("error", "No matching writable Bluetooth hidraw controller");
+        log_line("no matching writable Bluetooth hidraw controller found");
+        g_running = 0;
+        if (ui_thread_started) pthread_join(ui_thread, NULL);
+        return 2;
+    }
+    grab_ds5_evdev();
+    status_set_hid(&hid);
+    log_line("hid opened path=%s vid=0x%04x pid=0x%04x product=%s serial=%s",
+             hid.path, hid.vid, hid.pid, hid.product, hid.serial);
+
+    status_set_state("connecting", "Connecting to Windows bridge");
+    int sock = connect_tcp(cfg.host, cfg.port);
+    if (sock < 0) {
+        status_set_state("error", "TCP connect failed");
+        log_line("tcp connect failed host=%s port=%d errno=%d", cfg.host, cfg.port, errno);
+        close(hid.fd);
+        release_evdev_grabs();
+        g_running = 0;
+        if (ui_thread_started) pthread_join(ui_thread, NULL);
+        return 3;
+    }
+    status_set_tcp(1);
+    status_set_state("connected", "Waiting for host config");
+
+    cmub_device_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.vendor_id = hid.vid;
+    caps.product_id = hid.pid;
+    caps.version = hid.version;
+    caps.bus = hid.bus;
+    caps.input_report_len = 1024;
+    caps.output_report_len = 1024;
+    caps.feature_report_len = 64;
+    caps.flags = hid.is_bluetooth ? 1 : 0;
+    snprintf(caps.path, sizeof(caps.path), "%s", hid.path);
+    snprintf(caps.serial, sizeof(caps.serial), "%s", hid.serial);
+    snprintf(caps.product, sizeof(caps.product), "%s", hid.product);
+    snprintf(caps.manufacturer, sizeof(caps.manufacturer), "hidraw");
+    if (send_msg(sock, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, &caps, sizeof(caps)) != 0) {
+        status_set_state("error", "HELLO send failed");
+        log_line("hello send failed");
+        close(sock);
+        close(hid.fd);
+        release_evdev_grabs();
+        g_running = 0;
+        if (ui_thread_started) pthread_join(ui_thread, NULL);
+        return 3;
+    }
+
+    cmub_header_t h;
+    uint8_t *payload = NULL;
+    if (recv_msg(sock, &h, &payload) != 0 || h.type != CMUB_MSG_HOST_CONFIG ||
+        h.payload_len < sizeof(host_cfg)) {
+        status_set_state("error", "Host config receive failed");
+        log_line("host config receive failed");
+        free(payload);
+        close(sock);
+        close(hid.fd);
+        release_evdev_grabs();
+        g_running = 0;
+        if (ui_thread_started) pthread_join(ui_thread, NULL);
+        return 3;
+    }
+    memcpy(&host_cfg, payload, sizeof(host_cfg));
+    free(payload);
+    if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
+    log_line("host config pace_us=%u paced_count=%u", host_cfg.bt_pace_us, host_cfg.paced_report_count);
+    status_set_state("running", "Bridge active");
+
+    if (valid_bt_address(cfg.bt_address)) {
+        snprintf(stop_sniff_ctx.address, sizeof(stop_sniff_ctx.address), "%s", cfg.bt_address);
+        if (pthread_create(&stop_sniff_thread, NULL, stop_sniff_thread_main, &stop_sniff_ctx) == 0) {
+            stop_sniff_thread_started = 1;
+            log_line("periodic stopSniff temp address=%s interval_ms=5000", stop_sniff_ctx.address);
+        } else {
+            log_line("periodic stopSniff thread start failed errno=%d", errno);
+        }
+    }
+
+    if (pipe(input_wake_pipe) != 0) {
+        status_set_state("error", "Input wake pipe failed");
+        log_line("input wake pipe failed errno=%d", errno);
+        close(sock);
+        close(hid.fd);
+        release_evdev_grabs();
+        g_running = 0;
+        if (ui_thread_started) pthread_join(ui_thread, NULL);
+        return 3;
+    }
+    (void)fcntl(input_wake_pipe[0], F_SETFL, fcntl(input_wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(input_wake_pipe[1], F_SETFL, fcntl(input_wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+
+    input_thread_ctx_t input_ctx;
+    input_ctx.sock = sock;
+    input_ctx.hid = &hid;
+    input_ctx.wake_fd = input_wake_pipe[0];
+    if (pthread_create(&input_thread, NULL, input_thread_main, &input_ctx) == 0) {
+        input_thread_started = 1;
+    } else {
+        status_set_state("error", "Input thread start failed");
+        log_line("input thread start failed errno=%d", errno);
+        g_running = 0;
+    }
+
+    while (g_running) {
+        drain_paced(&hid, paced_q, &paced_head, &paced_count, &next_paced_us,
+                    host_cfg.bt_pace_us, &output_writes, &output_fails);
+
+        int timeout_ms = 50;
+        if (paced_count > 0 && next_paced_us != 0) {
+            uint64_t now = now_us();
+            timeout_ms = next_paced_us <= now ? 0 : (int)((next_paced_us - now) / 1000u);
+            if (timeout_ms > 50) timeout_ms = 50;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            log_line("poll failed errno=%d", errno);
+            break;
+        }
+
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            log_line("tcp poll issue revents=0x%x", pfd.revents);
+            break;
+        }
+
+        if (pfd.revents & POLLIN) {
+            payload = NULL;
+            if (recv_msg(sock, &h, &payload) != 0) {
+                status_set_state("disconnected", "TCP receive failed");
+                log_line("tcp receive failed");
+                free(payload);
+                break;
+            }
+            if (h.type == CMUB_MSG_OUTPUT_REPORT) {
+                if (should_pace(&host_cfg, &h, payload, h.payload_len)) {
+                    queue_paced(paced_q, &paced_head, &paced_count, payload, h.payload_len, &paced_drops);
+                } else if (hid_write_report(&hid, payload, h.payload_len) == 0) {
+                    output_writes++;
+                } else {
+                    output_fails++;
+                    log_line("hid output write failed errno=%d report=0x%02x len=%u",
+                             errno, h.payload_len ? payload[0] : 0, h.payload_len);
+                }
+            } else if (h.type == CMUB_MSG_FEATURE_GET) {
+                feature_gets++;
+                int ok = 0;
+                if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
+                    uint8_t feature[MAX_REPORT];
+                    memcpy(feature, payload, h.payload_len);
+                    if (ioctl(hid.fd, HIDIOCGFEATURE(h.payload_len), feature) >= 0) {
+                        ok = 1;
+                        if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK, h.request_id,
+                                     feature, h.payload_len) != 0) {
+                            g_running = 0;
+                        }
+                    }
+                }
+                if (!ok) {
+                    feature_fails++;
+                    log_line("feature get failed report=0x%02x len=%u errno=%d",
+                             h.payload_len ? payload[0] : 0, h.payload_len, errno);
+                    if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
+                        g_running = 0;
+                    }
+                }
+            } else if (h.type == CMUB_MSG_FEATURE_SET) {
+                feature_gets++;
+                int ok = 0;
+                if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
+                    uint8_t feature[MAX_REPORT];
+                    memcpy(feature, payload, h.payload_len);
+                    if (ioctl(hid.fd, HIDIOCSFEATURE(h.payload_len), feature) >= 0) {
+                        ok = 1;
+                        if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK, h.request_id,
+                                     NULL, 0) != 0) {
+                            g_running = 0;
+                        }
+                    }
+                }
+                if (!ok) {
+                    feature_fails++;
+                    log_line("feature set failed report=0x%02x len=%u errno=%d",
+                             h.payload_len ? payload[0] : 0, h.payload_len, errno);
+                    if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
+                        g_running = 0;
+                    }
+                }
+            } else if (h.type == CMUB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
+                memcpy(&host_cfg, payload, sizeof(host_cfg));
+            } else {
+                log_line("unexpected message type=%u len=%u", h.type, h.payload_len);
+            }
+            free(payload);
+        }
+
+        uint64_t now = now_us();
+        if (now - last_status_us >= 5000000ull) {
+            double window_s = (double)(now - last_status_us) / 1000000.0;
+            if (window_s <= 0.0) window_s = 0.001;
+            unsigned long input_now = status_input_total();
+            unsigned long input_delta = input_now - last_input;
+            unsigned long output_delta = output_writes - last_output;
+            double input_hz = (double)input_delta / window_s;
+            double output_hz = (double)output_delta / window_s;
+            log_line("summary window_s=%.3f input_hz=%.3f output_hz=%.3f paced_depth=%d feature_gets=%lu feature_fails=%lu output_fails=%lu paced_drops=%lu",
+                     window_s,
+                     input_hz,
+                     output_hz,
+                     paced_count,
+                     feature_gets,
+                     feature_fails,
+                     output_fails,
+                     paced_drops);
+            status_set_counters(output_writes,
+                                (unsigned long)(input_hz + 0.5),
+                                (unsigned long)(output_hz + 0.5),
+                                paced_count,
+                                feature_gets,
+                                feature_fails,
+                                output_fails,
+                                paced_drops);
+            last_input = input_now;
+            last_output = output_writes;
+            last_status_us = now;
+        }
+    }
+
+    status_set_state("stopping", "Closing bridge session");
+    g_running = 0;
+    if (stop_sniff_thread_started) pthread_join(stop_sniff_thread, NULL);
+    shutdown(sock, SHUT_RDWR);
+    if (input_wake_pipe[1] >= 0) {
+        uint8_t wake = 1;
+        (void)write(input_wake_pipe[1], &wake, sizeof(wake));
+    }
+    if (input_thread_started) pthread_join(input_thread, NULL);
+    if (input_wake_pipe[0] >= 0) close(input_wake_pipe[0]);
+    if (input_wake_pipe[1] >= 0) close(input_wake_pipe[1]);
+    close(sock);
+    close(hid.fd);
+    release_evdev_grabs();
+    status_set_tcp(0);
+    status_set_hid(NULL);
+    log_line("final input=%lu output=%lu feature_gets=%lu feature_fails=%lu output_fails=%lu paced_drops=%lu",
+             status_input_total(), output_writes, feature_gets, feature_fails, output_fails, paced_drops);
+    if (ui_thread_started) pthread_join(ui_thread, NULL);
+    return 0;
+}
