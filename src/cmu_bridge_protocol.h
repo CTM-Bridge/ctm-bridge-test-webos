@@ -49,6 +49,11 @@ typedef struct {
 } cmub_device_caps_t;
 
 typedef struct {
+    uint32_t report_descriptor_len;
+    uint8_t reserved[28];
+} cmub_hid_descriptor_info_t;
+
+typedef struct {
     uint32_t bt_pace_us;
     uint16_t input_report_len;
     uint16_t output_report_len;

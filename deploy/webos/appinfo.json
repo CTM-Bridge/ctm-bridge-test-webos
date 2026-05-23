@@ -3,10 +3,10 @@
   "version": "0.1.0",
   "vendor": "local",
   "type": "native",
-  "main": "bin/cmu_bridge_test",
-  "title": "CMU Bridge Test",
+  "main": "bin/cmu_bridge_lvgl_ui",
+  "title": "CMU Device Bridge",
   "icon": "icon.png",
-  "largeIcon": "icon.png",
+  "largeIcon": "icon_large.png",
   "uiRevision": 2,
   "requiredPermissions": [
     "all"

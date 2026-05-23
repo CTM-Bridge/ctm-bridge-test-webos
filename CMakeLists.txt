@@ -1,15 +1,39 @@
 cmake_minimum_required(VERSION 3.19)
-project(cmu_bridge_test VERSION 0.1.0 LANGUAGES C)
+project(cmu_bridge_test VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(SDL2_TTF REQUIRED SDL2_ttf)
 
+set(MOONLIGHT_TV_DIR "${CMAKE_SOURCE_DIR}/../moonlight-tv" CACHE PATH "Path to the local moonlight-tv checkout")
+set(LVGL_ROOT "${MOONLIGHT_TV_DIR}/third_party/lvgl")
+if(NOT EXISTS "${LVGL_ROOT}/src/lvgl.h")
+  message(FATAL_ERROR "Moonlight LVGL source not found at ${LVGL_ROOT}. Set MOONLIGHT_TV_DIR.")
+endif()
+
+file(GLOB_RECURSE CMU_LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_ROOT}/src/*.c")
+add_library(cmu_lvgl STATIC ${CMU_LVGL_SOURCES})
+target_include_directories(cmu_lvgl PUBLIC
+  "${LVGL_ROOT}"
+  "${LVGL_ROOT}/src"
+  "${CMAKE_SOURCE_DIR}/src/lvgl"
+  ${SDL2_INCLUDE_DIRS}
+)
+target_compile_definitions(cmu_lvgl PUBLIC LV_CONF_INCLUDE_SIMPLE)
+target_compile_options(cmu_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
+
 add_executable(cmu_bridge_test
   src/main.c
+)
+
+add_executable(cmu_bridge_lvgl_ui
+  src/lvgl_ui.c
+  src/tv_bridge_worker.c
 )
 
 add_executable(cmu_usbipd_webos
@@ -44,14 +68,34 @@ target_link_libraries(cmu_bridge_test PRIVATE
   ${SDL2_TTF_LIBRARIES}
 )
 
+target_include_directories(cmu_bridge_lvgl_ui PRIVATE
+  src
+  ${SDL2_INCLUDE_DIRS}
+  "${LVGL_ROOT}"
+  "${LVGL_ROOT}/src"
+)
+target_compile_options(cmu_bridge_lvgl_ui PRIVATE
+  ${SDL2_CFLAGS_OTHER}
+)
+target_link_directories(cmu_bridge_lvgl_ui PRIVATE
+  ${SDL2_LIBRARY_DIRS}
+)
+target_link_libraries(cmu_bridge_lvgl_ui PRIVATE
+  pthread
+  m
+  cmu_lvgl
+  ${SDL2_LIBRARIES}
+)
+
 target_link_libraries(cmu_usbipd_webos PRIVATE
   pthread
 )
 
 install(FILES deploy/webos/appinfo.json DESTINATION .)
 install(FILES "${CMAKE_SOURCE_DIR}/icon.png" DESTINATION . OPTIONAL)
+install(FILES "${CMAKE_SOURCE_DIR}/icon_large.png" DESTINATION . OPTIONAL)
 install(FILES "${CMAKE_SOURCE_DIR}/assets/font.ttf" DESTINATION assets)
-install(TARGETS cmu_bridge_test cmu_usbipd_webos cmu_hidraw_bridge DESTINATION bin)
+install(TARGETS cmu_bridge_lvgl_ui cmu_usbipd_webos cmu_hidraw_bridge DESTINATION bin)
 
 set(CPACK_PACKAGE_NAME "com.local.cmubridge")
 set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}_${PROJECT_VERSION}_arm")

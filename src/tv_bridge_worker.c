@@ -1,0 +1,700 @@
+#define _GNU_SOURCE
+
+#include "tv_bridge_worker.h"
+#include "cmu_bridge_protocol.h"
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/hidraw.h>
+#include <linux/input.h>
+#endif
+
+#ifndef HIDIOCGRAWINFO
+struct hidraw_devinfo {
+    unsigned int bustype;
+    short vendor;
+    short product;
+};
+#define HIDIOCGRAWINFO _IOR('H', 0x03, struct hidraw_devinfo)
+#endif
+
+#ifndef HIDIOCGRAWNAME
+#define HIDIOCGRAWNAME(len) _IOC(_IOC_READ, 'H', 0x04, len)
+#endif
+
+#ifndef HIDIOCGFEATURE
+#define HIDIOCGFEATURE(len) _IOC(_IOC_READ | _IOC_WRITE, 'H', 0x07, len)
+#endif
+
+#ifndef HIDIOCSFEATURE
+#define HIDIOCSFEATURE(len) _IOC(_IOC_READ | _IOC_WRITE, 'H', 0x06, len)
+#endif
+
+#ifndef HIDIOCGRDESCSIZE
+#define HIDIOCGRDESCSIZE _IOR('H', 0x01, int)
+#endif
+
+#define MAX_REPORT_DESCRIPTOR 4096
+
+#ifdef HIDRAW_MAX_DESCRIPTOR_SIZE
+typedef struct hidraw_report_descriptor rd_t;
+#else
+struct rd_t_local {
+    uint32_t size;
+    unsigned char value[MAX_REPORT_DESCRIPTOR];
+};
+typedef struct rd_t_local rd_t;
+#ifndef HIDIOCGRDESC
+#define HIDIOCGRDESC _IOR('H', 0x02, rd_t)
+#endif
+#endif
+
+#ifndef EVIOCGRAB
+#define EVIOCGRAB _IOW('E', 0x90, int)
+#endif
+
+#define BUS_BLUETOOTH 0x05
+#define MAX_REPORT 4096
+#define PACED_QUEUE_CAP 32
+#define MAX_EVDEV_GRABS 16
+
+typedef struct {
+    uint8_t data[MAX_REPORT];
+    size_t len;
+} queued_report_t;
+
+typedef struct {
+    int fd;
+    char path[64];
+} evdev_grab_t;
+
+struct tv_bridge_worker {
+    tv_bridge_worker_config_t cfg;
+    pthread_t thread;
+    pthread_t input_thread;
+    int input_thread_started;
+    volatile int stop;
+    int sock;
+    int hid_fd;
+    int wake_pipe[2];
+    pthread_mutex_t send_mutex;
+    uint32_t send_sequence;
+    evdev_grab_t evdev_grabs[MAX_EVDEV_GRABS];
+    int evdev_grab_count;
+};
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static int send_all(int fd, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int recv_all(int fd, void *data, size_t len)
+{
+    uint8_t *p = (uint8_t *)data;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int send_msg(tv_bridge_worker_t *w, uint16_t type, uint32_t flags,
+                    uint32_t request_id, const void *payload, size_t len)
+{
+    if (!w || w->sock < 0 || len > CMUB_MAX_PAYLOAD) return -1;
+    cmub_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic = CMUB_MAGIC;
+    h.version = CMUB_VERSION;
+    h.type = type;
+    h.flags = flags;
+    h.timestamp_us = now_us();
+    h.request_id = request_id;
+    h.payload_len = (uint32_t)len;
+
+    pthread_mutex_lock(&w->send_mutex);
+    h.sequence = ++w->send_sequence;
+    int rc = 0;
+    if (send_all(w->sock, &h, sizeof(h)) != 0) rc = -1;
+    else if (len && send_all(w->sock, payload, len) != 0) rc = -1;
+    pthread_mutex_unlock(&w->send_mutex);
+    return rc;
+}
+
+static int recv_msg(int fd, cmub_header_t *h, uint8_t **payload)
+{
+    *payload = NULL;
+    if (recv_all(fd, h, sizeof(*h)) != 0) return -1;
+    if (h->magic != CMUB_MAGIC || h->version != CMUB_VERSION ||
+        h->payload_len > CMUB_MAX_PAYLOAD) {
+        return -1;
+    }
+    if (h->payload_len) {
+        *payload = (uint8_t *)malloc(h->payload_len);
+        if (!*payload) return -1;
+        if (recv_all(fd, *payload, h->payload_len) != 0) {
+            free(*payload);
+            *payload = NULL;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int connect_tcp(const char *host, int port)
+{
+    char port_text[16];
+    struct addrinfo hints;
+    struct addrinfo *result = NULL;
+    snprintf(port_text, sizeof(port_text), "%d", port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo(host, port_text, &hints, &result) != 0) return -1;
+
+    int fd = -1;
+    for (struct addrinfo *rp = result; rp; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(result);
+    if (fd >= 0) {
+        int yes = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    }
+    return fd;
+}
+
+static int read_text_file(const char *path, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return -1;
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, out, out_len - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
+                     out[n - 1] == ' ' || out[n - 1] == '\t')) {
+        out[--n] = '\0';
+    }
+    return 0;
+}
+
+static int hex_equals(const char *text, unsigned int value)
+{
+    if (!text || !text[0]) return 0;
+    char *end = NULL;
+    unsigned long parsed = strtoul(text, &end, 16);
+    return end != text && parsed == value;
+}
+
+static void request_full_bt_mode(int fd)
+{
+    uint8_t feature[64];
+    memset(feature, 0, sizeof(feature));
+    feature[0] = 0x05;
+    if (ioctl(fd, HIDIOCGFEATURE(sizeof(feature)), feature) < 0) {
+        fprintf(stderr, "bridge worker feature 0x05 failed errno=%d\n", errno);
+    }
+}
+
+static uint32_t hid_item_u32(const uint8_t *p, size_t n)
+{
+    uint32_t v = 0;
+    for (size_t i = 0; i < n && i < 4; i++) v |= ((uint32_t)p[i]) << (i * 8);
+    return v;
+}
+
+static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, cmub_device_caps_t *caps)
+{
+    uint32_t report_size = 0, report_count = 0, report_id = 0;
+    uint32_t max_in = 0, max_out = 0, max_feature = 0;
+    for (uint32_t i = 0; i < desc_len;) {
+        uint8_t b = desc[i++];
+        if (b == 0xfe) {
+            if (i + 2 > desc_len) break;
+            uint8_t long_len = desc[i++];
+            i++;
+            if (i + long_len > desc_len) break;
+            i += long_len;
+            continue;
+        }
+        uint32_t size_code = b & 0x03;
+        uint32_t item_len = size_code == 3 ? 4 : size_code;
+        uint8_t type = (uint8_t)((b >> 2) & 0x03);
+        uint8_t tag = (uint8_t)((b >> 4) & 0x0f);
+        if (i + item_len > desc_len) break;
+        uint32_t value = hid_item_u32(desc + i, item_len);
+        i += item_len;
+
+        if (type == 1) {
+            if (tag == 7) report_size = value;
+            else if (tag == 8) report_id = value & 0xff;
+            else if (tag == 9) report_count = value;
+        } else if (type == 0 && (tag == 8 || tag == 9 || tag == 11)) {
+            uint32_t bits = report_size * report_count;
+            uint32_t bytes = (bits + 7) / 8 + (report_id ? 1 : 0);
+            if (tag == 8 && bytes > max_in) max_in = bytes;
+            else if (tag == 9 && bytes > max_out) max_out = bytes;
+            else if (tag == 11 && bytes > max_feature) max_feature = bytes;
+        }
+    }
+    if (max_in && max_in < 65536) caps->input_report_len = (uint16_t)max_in;
+    if (max_out && max_out < 65536) caps->output_report_len = (uint16_t)max_out;
+    if (max_feature && max_feature < 65536) caps->feature_report_len = (uint16_t)max_feature;
+}
+
+static uint32_t read_report_descriptor(int fd, uint8_t *out, uint32_t out_cap)
+{
+    int desc_size = 0;
+    if (ioctl(fd, HIDIOCGRDESCSIZE, &desc_size) != 0 || desc_size <= 0) return 0;
+    if ((uint32_t)desc_size > out_cap) desc_size = (int)out_cap;
+    rd_t rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.size = (uint32_t)desc_size;
+    if (ioctl(fd, HIDIOCGRDESC, &rd) != 0) return 0;
+    memcpy(out, rd.value, (uint32_t)desc_size);
+    return (uint32_t)desc_size;
+}
+
+static int open_hid(tv_bridge_worker_t *w, cmub_device_caps_t *caps,
+                    uint8_t *report_desc, uint32_t *report_desc_len)
+{
+    int fd = open(w->cfg.path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    struct hidraw_devinfo info;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(fd, HIDIOCGRAWINFO, &info) < 0) {
+        close(fd);
+        return -1;
+    }
+    unsigned int vid = (unsigned short)info.vendor;
+    unsigned int pid = (unsigned short)info.product;
+    if ((w->cfg.vid && vid != w->cfg.vid) || (w->cfg.pid && pid != w->cfg.pid)) {
+        close(fd);
+        return -1;
+    }
+
+    memset(caps, 0, sizeof(*caps));
+    caps->vendor_id = (uint16_t)vid;
+    caps->product_id = (uint16_t)pid;
+    caps->bus = info.bustype ? (uint16_t)info.bustype : BUS_BLUETOOTH;
+    caps->input_report_len = 1024;
+    caps->output_report_len = 1024;
+    caps->feature_report_len = 64;
+    caps->flags = 1;
+    snprintf(caps->path, sizeof(caps->path), "%s", w->cfg.path);
+    snprintf(caps->serial, sizeof(caps->serial), "%s", w->cfg.bt_address);
+    snprintf(caps->manufacturer, sizeof(caps->manufacturer), "hidraw");
+    if (ioctl(fd, HIDIOCGRAWNAME(sizeof(caps->product) - 1), caps->product) < 0 ||
+        caps->product[0] == '\0') {
+        snprintf(caps->product, sizeof(caps->product), "hidraw");
+    }
+
+    *report_desc_len = read_report_descriptor(fd, report_desc, MAX_REPORT_DESCRIPTOR);
+    if (*report_desc_len) {
+        derive_report_lengths(report_desc, *report_desc_len, caps);
+        if (caps->input_report_len < 1024) caps->input_report_len = 1024;
+        if (caps->output_report_len < 1024) caps->output_report_len = 1024;
+    }
+
+    request_full_bt_mode(fd);
+    return fd;
+}
+
+static void grab_matching_evdev(tv_bridge_worker_t *w)
+{
+    DIR *dir = opendir("/sys/class/input");
+    if (!dir) {
+        fprintf(stderr, "bridge worker evdev grab skipped errno=%d\n", errno);
+        return;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "input", 5) != 0) continue;
+        char vendor_path[160];
+        char product_path[160];
+        char vendor[32] = {0};
+        char product[32] = {0};
+        snprintf(vendor_path, sizeof(vendor_path), "/sys/class/input/%s/id/vendor", ent->d_name);
+        snprintf(product_path, sizeof(product_path), "/sys/class/input/%s/id/product", ent->d_name);
+        if (read_text_file(vendor_path, vendor, sizeof(vendor)) != 0 ||
+            read_text_file(product_path, product, sizeof(product)) != 0 ||
+            !hex_equals(vendor, w->cfg.vid) ||
+            !hex_equals(product, w->cfg.pid)) {
+            continue;
+        }
+
+        char input_dir[160];
+        snprintf(input_dir, sizeof(input_dir), "/sys/class/input/%s", ent->d_name);
+        DIR *input = opendir(input_dir);
+        if (!input) continue;
+        struct dirent *child;
+        while ((child = readdir(input)) != NULL && w->evdev_grab_count < MAX_EVDEV_GRABS) {
+            if (strncmp(child->d_name, "event", 5) != 0) continue;
+            char dev_path[64];
+            snprintf(dev_path, sizeof(dev_path), "/dev/input/%s", child->d_name);
+            int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) continue;
+            if (ioctl(fd, EVIOCGRAB, 1) == 0) {
+                int idx = w->evdev_grab_count++;
+                w->evdev_grabs[idx].fd = fd;
+                snprintf(w->evdev_grabs[idx].path, sizeof(w->evdev_grabs[idx].path), "%s", dev_path);
+                fprintf(stderr, "bridge worker grabbed %s\n", dev_path);
+            } else {
+                close(fd);
+            }
+        }
+        closedir(input);
+    }
+    closedir(dir);
+}
+
+static void release_evdev_grabs(tv_bridge_worker_t *w)
+{
+    for (int i = 0; i < w->evdev_grab_count; ++i) {
+        if (w->evdev_grabs[i].fd >= 0) {
+            ioctl(w->evdev_grabs[i].fd, EVIOCGRAB, 0);
+            close(w->evdev_grabs[i].fd);
+            w->evdev_grabs[i].fd = -1;
+        }
+    }
+    w->evdev_grab_count = 0;
+}
+
+static int should_pace(const cmub_host_config_t *cfg, const cmub_header_t *h,
+                       const uint8_t *payload, size_t len)
+{
+    if ((h->flags & CMUB_FLAG_PACED) != 0) return 1;
+    if (!payload || len == 0) return 0;
+    for (int i = 0; i < cfg->paced_report_count && i < 16; i++) {
+        if (payload[0] == cfg->paced_report_ids[i]) return 1;
+    }
+    return 0;
+}
+
+static void queue_paced(queued_report_t *q, int *head, int *count,
+                        const uint8_t *data, size_t len)
+{
+    if (len > MAX_REPORT) return;
+    if (*count >= PACED_QUEUE_CAP) {
+        *head = (*head + 1) % PACED_QUEUE_CAP;
+        (*count)--;
+    }
+    int idx = (*head + *count) % PACED_QUEUE_CAP;
+    memcpy(q[idx].data, data, len);
+    q[idx].len = len;
+    (*count)++;
+}
+
+static int hid_write_report(tv_bridge_worker_t *w, const uint8_t *data, size_t len)
+{
+    if (!w || w->hid_fd < 0 || !data || len == 0) return -1;
+    ssize_t n = write(w->hid_fd, data, len);
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+static void drain_paced(tv_bridge_worker_t *w, queued_report_t *q, int *head, int *count,
+                        uint64_t *next_us, uint32_t pace_us)
+{
+    uint64_t now = now_us();
+    if (*count <= 0) {
+        *next_us = 0;
+        return;
+    }
+    if (*next_us == 0) *next_us = now;
+    while (*count > 0 && now >= *next_us) {
+        queued_report_t *r = &q[*head];
+        (void)hid_write_report(w, r->data, r->len);
+        *head = (*head + 1) % PACED_QUEUE_CAP;
+        (*count)--;
+        if (pace_us == 0) pace_us = 10667;
+        *next_us += pace_us;
+        if (*next_us + pace_us < now) *next_us = now + pace_us;
+        now = now_us();
+    }
+    if (*count <= 0) *next_us = 0;
+}
+
+static void *input_thread_main(void *arg)
+{
+    tv_bridge_worker_t *w = (tv_bridge_worker_t *)arg;
+    while (!w->stop) {
+        struct pollfd pfds[2];
+        pfds[0].fd = w->hid_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = w->wake_pipe[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        int pr = poll(pfds, 2, 1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (pfds[1].revents & POLLIN) break;
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (!(pfds[0].revents & POLLIN)) continue;
+
+        for (;;) {
+            uint8_t buf[MAX_REPORT];
+            ssize_t n = read(w->hid_fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (send_msg(w, CMUB_MSG_INPUT_REPORT, CMUB_FLAG_OK, 0, buf, (size_t)n) != 0) {
+                    w->stop = 1;
+                    break;
+                }
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int send_hello(tv_bridge_worker_t *w, const cmub_device_caps_t *caps,
+                      const uint8_t *report_desc, uint32_t report_desc_len)
+{
+    cmub_hid_descriptor_info_t desc_info;
+    memset(&desc_info, 0, sizeof(desc_info));
+    desc_info.report_descriptor_len = report_desc_len;
+
+    size_t hello_len = sizeof(*caps) + sizeof(desc_info) + report_desc_len;
+    uint8_t *hello = (uint8_t *)malloc(hello_len);
+    if (!hello) return -1;
+    memcpy(hello, caps, sizeof(*caps));
+    memcpy(hello + sizeof(*caps), &desc_info, sizeof(desc_info));
+    if (report_desc_len) {
+        memcpy(hello + sizeof(*caps) + sizeof(desc_info), report_desc, report_desc_len);
+    }
+    int rc = send_msg(w, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, hello, hello_len);
+    free(hello);
+    return rc;
+}
+
+static void *worker_main(void *arg)
+{
+    tv_bridge_worker_t *w = (tv_bridge_worker_t *)arg;
+    cmub_device_caps_t caps;
+    cmub_host_config_t host_cfg;
+    uint8_t report_desc[MAX_REPORT_DESCRIPTOR];
+    uint32_t report_desc_len = 0;
+    queued_report_t paced_q[PACED_QUEUE_CAP];
+    int paced_head = 0;
+    int paced_count = 0;
+    uint64_t next_paced_us = 0;
+
+    memset(&host_cfg, 0, sizeof(host_cfg));
+    memset(paced_q, 0, sizeof(paced_q));
+
+    w->hid_fd = open_hid(w, &caps, report_desc, &report_desc_len);
+    if (w->hid_fd < 0) {
+        fprintf(stderr, "bridge worker hid open failed path=%s errno=%d\n", w->cfg.path, errno);
+        w->stop = 1;
+        return NULL;
+    }
+    grab_matching_evdev(w);
+
+    w->sock = connect_tcp(w->cfg.host, w->cfg.port);
+    if (w->sock < 0) {
+        fprintf(stderr, "bridge worker tcp connect failed host=%s port=%d errno=%d\n",
+                w->cfg.host, w->cfg.port, errno);
+        w->stop = 1;
+        return NULL;
+    }
+
+    if (send_hello(w, &caps, report_desc, report_desc_len) != 0) {
+        fprintf(stderr, "bridge worker HELLO failed\n");
+        w->stop = 1;
+        return NULL;
+    }
+
+    cmub_header_t h;
+    uint8_t *payload = NULL;
+    if (recv_msg(w->sock, &h, &payload) != 0 || h.type != CMUB_MSG_HOST_CONFIG ||
+        h.payload_len < sizeof(host_cfg)) {
+        fprintf(stderr, "bridge worker host config failed\n");
+        free(payload);
+        w->stop = 1;
+        return NULL;
+    }
+    memcpy(&host_cfg, payload, sizeof(host_cfg));
+    free(payload);
+    if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
+
+    if (pipe(w->wake_pipe) != 0) {
+        fprintf(stderr, "bridge worker wake pipe failed errno=%d\n", errno);
+        w->stop = 1;
+        return NULL;
+    }
+    (void)fcntl(w->wake_pipe[0], F_SETFL, fcntl(w->wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(w->wake_pipe[1], F_SETFL, fcntl(w->wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+
+    if (pthread_create(&w->input_thread, NULL, input_thread_main, w) == 0) {
+        w->input_thread_started = 1;
+    } else {
+        fprintf(stderr, "bridge worker input thread failed errno=%d\n", errno);
+        w->stop = 1;
+    }
+
+    fprintf(stderr, "bridge worker active host=%s port=%d path=%s product=%s\n",
+            w->cfg.host, w->cfg.port, w->cfg.path, caps.product);
+
+    while (!w->stop) {
+        drain_paced(w, paced_q, &paced_head, &paced_count, &next_paced_us, host_cfg.bt_pace_us);
+
+        int timeout_ms = 50;
+        if (paced_count > 0 && next_paced_us != 0) {
+            uint64_t now = now_us();
+            timeout_ms = next_paced_us <= now ? 0 : (int)((next_paced_us - now) / 1000u);
+            if (timeout_ms > 50) timeout_ms = 50;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = w->sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (!(pfd.revents & POLLIN)) continue;
+
+        payload = NULL;
+        if (recv_msg(w->sock, &h, &payload) != 0) {
+            free(payload);
+            break;
+        }
+        if (h.type == CMUB_MSG_OUTPUT_REPORT) {
+            if (should_pace(&host_cfg, &h, payload, h.payload_len)) {
+                queue_paced(paced_q, &paced_head, &paced_count, payload, h.payload_len);
+            } else {
+                (void)hid_write_report(w, payload, h.payload_len);
+            }
+        } else if (h.type == CMUB_MSG_FEATURE_GET) {
+            int ok = 0;
+            if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
+                uint8_t feature[MAX_REPORT];
+                memcpy(feature, payload, h.payload_len);
+                if (ioctl(w->hid_fd, HIDIOCGFEATURE(h.payload_len), feature) >= 0) {
+                    ok = send_msg(w, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK,
+                                  h.request_id, feature, h.payload_len) == 0;
+                }
+            }
+            if (!ok) {
+                (void)send_msg(w, CMUB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0);
+            }
+        } else if (h.type == CMUB_MSG_FEATURE_SET) {
+            int ok = 0;
+            if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
+                uint8_t feature[MAX_REPORT];
+                memcpy(feature, payload, h.payload_len);
+                ok = ioctl(w->hid_fd, HIDIOCSFEATURE(h.payload_len), feature) >= 0;
+            }
+            (void)send_msg(w, CMUB_MSG_FEATURE_REPORT, ok ? CMUB_FLAG_OK : 0,
+                           h.request_id, NULL, 0);
+        } else if (h.type == CMUB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
+            memcpy(&host_cfg, payload, sizeof(host_cfg));
+            if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
+        }
+        free(payload);
+    }
+
+    w->stop = 1;
+    if (w->wake_pipe[1] >= 0) {
+        (void)write(w->wake_pipe[1], "x", 1);
+    }
+    if (w->input_thread_started) {
+        pthread_join(w->input_thread, NULL);
+        w->input_thread_started = 0;
+    }
+    return NULL;
+}
+
+int tv_bridge_worker_start(tv_bridge_worker_t **out, const tv_bridge_worker_config_t *cfg)
+{
+    if (!out || !cfg || !cfg->host[0] || !cfg->path[0] || cfg->port <= 0) return -1;
+    tv_bridge_worker_t *w = (tv_bridge_worker_t *)calloc(1, sizeof(*w));
+    if (!w) return -1;
+    w->cfg = *cfg;
+    w->sock = -1;
+    w->hid_fd = -1;
+    w->wake_pipe[0] = -1;
+    w->wake_pipe[1] = -1;
+    for (int i = 0; i < MAX_EVDEV_GRABS; ++i) w->evdev_grabs[i].fd = -1;
+    pthread_mutex_init(&w->send_mutex, NULL);
+
+    if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
+        pthread_mutex_destroy(&w->send_mutex);
+        free(w);
+        return -1;
+    }
+    *out = w;
+    return 0;
+}
+
+void tv_bridge_worker_stop(tv_bridge_worker_t *w)
+{
+    if (!w) return;
+    w->stop = 1;
+    if (w->sock >= 0) shutdown(w->sock, SHUT_RDWR);
+    if (w->wake_pipe[1] >= 0) {
+        (void)write(w->wake_pipe[1], "x", 1);
+    }
+    pthread_join(w->thread, NULL);
+    if (w->sock >= 0) close(w->sock);
+    if (w->hid_fd >= 0) close(w->hid_fd);
+    if (w->wake_pipe[0] >= 0) close(w->wake_pipe[0]);
+    if (w->wake_pipe[1] >= 0) close(w->wake_pipe[1]);
+    release_evdev_grabs(w);
+    pthread_mutex_destroy(&w->send_mutex);
+    free(w);
+}

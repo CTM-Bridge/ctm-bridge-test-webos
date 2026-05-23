@@ -6,6 +6,7 @@ ROOT_DIST_DIR="$(cd "$SOURCE_DIR/.." && pwd)/dist"
 WORK_DIR="${WORK_DIR:-/private/tmp/cmu-bridge-test-webos-build}"
 SDK="${SDK:-$HOME/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot}"
 TOOLCHAIN_FILE="${TOOLCHAIN_FILE:-$SDK/share/buildroot/toolchainfile.cmake}"
+MOONLIGHT_TV_DIR="${MOONLIGHT_TV_DIR:-$(cd "$SOURCE_DIR/../moonlight-tv" && pwd)}"
 
 for tool in cmake cpack ares-package rsync pkg-config; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -22,6 +23,12 @@ fi
 
 if [[ ! -x "$SDK/bin/arm-webos-linux-gnueabi-gcc" ]]; then
   echo "Missing webOS ARM compiler: $SDK/bin/arm-webos-linux-gnueabi-gcc" >&2
+  exit 1
+fi
+
+if [[ ! -f "$MOONLIGHT_TV_DIR/third_party/lvgl/src/lvgl.h" ]]; then
+  echo "Missing Moonlight LVGL source: $MOONLIGHT_TV_DIR/third_party/lvgl" >&2
+  echo "Set MOONLIGHT_TV_DIR=/path/to/moonlight-tv" >&2
   exit 1
 fi
 
@@ -46,6 +53,7 @@ fi
 
 cmake -B build \
   -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+  -DMOONLIGHT_TV_DIR="$MOONLIGHT_TV_DIR" \
   -DCMAKE_AR="$SDK/bin/arm-webos-linux-gnueabi-ar" \
   -DCMAKE_RANLIB="$SDK/bin/arm-webos-linux-gnueabi-ranlib"
 cmake --build build --target package

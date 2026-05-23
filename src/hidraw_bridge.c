@@ -54,6 +54,23 @@ struct hidraw_devinfo { unsigned int bustype; short vendor; short product; };
 #ifndef HIDIOCGRDESCSIZE
 #define HIDIOCGRDESCSIZE _IOR('H', 0x01, int)
 #endif
+#ifndef HIDIOCGRAWPHYS
+#define HIDIOCGRAWPHYS(len) _IOC(_IOC_READ, 'H', 0x05, len)
+#endif
+#ifndef HIDIOCGRAWUNIQ
+#define HIDIOCGRAWUNIQ(len) _IOC(_IOC_READ, 'H', 0x08, len)
+#endif
+/* linux/hidraw.h provides struct hidraw_report_descriptor; if absent on the
+   target sysroot, fall back to a local definition matching the kernel's. */
+#ifdef HIDRAW_MAX_DESCRIPTOR_SIZE
+typedef struct hidraw_report_descriptor rd_t;
+#else
+struct rd_t_local { uint32_t size; unsigned char value[4096]; };
+typedef struct rd_t_local rd_t;
+#ifndef HIDIOCGRDESC
+#define HIDIOCGRDESC _IOR('H', 0x02, rd_t)
+#endif
+#endif
 #ifndef HIDIOCGFEATURE
 #define HIDIOCGFEATURE(len) _IOC(_IOC_READ | _IOC_WRITE, 'H', 0x07, len)
 #endif
@@ -136,6 +153,62 @@ static int send_msg(int fd, uint16_t type, uint32_t flags, uint32_t seq, uint32_
     return 0;
 }
 
+static uint32_t hid_item_u32(const uint8_t *p, size_t n) {
+    uint32_t v = 0;
+    for (size_t i = 0; i < n && i < 4; i++) v |= ((uint32_t)p[i]) << (i * 8);
+    return v;
+}
+
+static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, cmub_device_caps_t *caps) {
+    uint32_t report_size = 0, report_count = 0, report_id = 0;
+    uint32_t max_in = 0, max_out = 0, max_feature = 0;
+    for (uint32_t i = 0; i < desc_len;) {
+        uint8_t b = desc[i++];
+        if (b == 0xfe) {
+            if (i + 2 > desc_len) break;
+            uint8_t long_len = desc[i++];
+            i++; /* long item tag */
+            if (i + long_len > desc_len) break;
+            i += long_len;
+            continue;
+        }
+        uint32_t size_code = b & 0x03;
+        uint32_t item_len = size_code == 3 ? 4 : size_code;
+        uint8_t type = (uint8_t)((b >> 2) & 0x03);
+        uint8_t tag = (uint8_t)((b >> 4) & 0x0f);
+        if (i + item_len > desc_len) break;
+        uint32_t value = hid_item_u32(desc + i, item_len);
+        i += item_len;
+
+        if (type == 1) {
+            if (tag == 7) report_size = value;
+            else if (tag == 8) report_id = value & 0xff;
+            else if (tag == 9) report_count = value;
+        } else if (type == 0 && (tag == 8 || tag == 9 || tag == 11)) {
+            uint32_t bits = report_size * report_count;
+            uint32_t bytes = (bits + 7) / 8 + (report_id ? 1 : 0);
+            if (tag == 8 && bytes > max_in) max_in = bytes;
+            else if (tag == 9 && bytes > max_out) max_out = bytes;
+            else if (tag == 11 && bytes > max_feature) max_feature = bytes;
+        }
+    }
+    if (max_in && max_in < 65536) caps->input_report_len = (uint16_t)max_in;
+    if (max_out && max_out < 65536) caps->output_report_len = (uint16_t)max_out;
+    if (max_feature && max_feature < 65536) caps->feature_report_len = (uint16_t)max_feature;
+}
+
+static uint32_t read_report_descriptor(int fd, uint8_t *out, uint32_t out_cap) {
+    int desc_size = 0;
+    if (ioctl(fd, HIDIOCGRDESCSIZE, &desc_size) != 0 || desc_size <= 0) return 0;
+    if ((uint32_t)desc_size > out_cap) desc_size = (int)out_cap;
+    rd_t rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.size = (uint32_t)desc_size;
+    if (ioctl(fd, HIDIOCGRDESC, &rd) != 0) return 0;
+    memcpy(out, rd.value, (uint32_t)desc_size);
+    return (uint32_t)desc_size;
+}
+
 static int open_hidraw(const char *path, cmub_device_caps_t *caps_out) {
     int fd = open(path, O_RDWR | O_NONBLOCK);
     if (fd < 0) return -1;
@@ -166,11 +239,34 @@ static int handle_client(int cli, const char *dev_path) {
     log_line("opened %s vid=%04x pid=%04x bus=%04x name=\"%s\"",
              dev_path, caps.vendor_id, caps.product_id, caps.bus, caps.product);
 
-    /* HELLO carries the caps so the Windows side knows what it just attached to. */
-    if (send_msg(cli, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, 0, &caps, sizeof(caps)) < 0) {
+    uint8_t report_desc[MAX_HID_REPORT];
+    uint32_t report_desc_len = read_report_descriptor(hfd, report_desc, sizeof(report_desc));
+    if (report_desc_len) {
+        derive_report_lengths(report_desc, report_desc_len, &caps);
+    }
+
+    cmub_hid_descriptor_info_t desc_info;
+    memset(&desc_info, 0, sizeof(desc_info));
+    desc_info.report_descriptor_len = report_desc_len;
+    uint32_t hello_len = (uint32_t)(sizeof(caps) + sizeof(desc_info) + report_desc_len);
+    uint8_t *hello = (uint8_t *)malloc(hello_len);
+    if (!hello) {
+        close(hfd);
+        return -1;
+    }
+    memcpy(hello, &caps, sizeof(caps));
+    memcpy(hello + sizeof(caps), &desc_info, sizeof(desc_info));
+    if (report_desc_len) {
+        memcpy(hello + sizeof(caps) + sizeof(desc_info), report_desc, report_desc_len);
+    }
+
+    /* HELLO carries caps plus the real HID report descriptor when available. */
+    if (send_msg(cli, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, 0, hello, hello_len) < 0) {
         log_line("HELLO send failed: %s", strerror(errno));
+        free(hello);
         close(hfd); return -1;
     }
+    free(hello);
 
     uint32_t seq_in = 0;
     uint8_t  buf[MAX_HID_REPORT];
@@ -273,24 +369,6 @@ static void escape_json(const char *in, char *out, size_t outsz) {
     }
     out[o] = 0;
 }
-
-#ifndef HIDIOCGRAWPHYS
-#define HIDIOCGRAWPHYS(len) _IOC(_IOC_READ, 'H', 0x05, len)
-#endif
-#ifndef HIDIOCGRAWUNIQ
-#define HIDIOCGRAWUNIQ(len) _IOC(_IOC_READ, 'H', 0x08, len)
-#endif
-/* linux/hidraw.h provides struct hidraw_report_descriptor; if absent on the
-   target sysroot, fall back to a local definition matching the kernel's. */
-#ifdef HIDRAW_MAX_DESCRIPTOR_SIZE
-typedef struct hidraw_report_descriptor rd_t;
-#else
-struct rd_t_local { uint32_t size; unsigned char value[4096]; };
-typedef struct rd_t_local rd_t;
-#ifndef HIDIOCGRDESC
-#define HIDIOCGRDESC _IOR('H', 0x02, rd_t)
-#endif
-#endif
 
 static int do_enumerate(void) {
     /* Pure /dev/hidrawN + ioctl walk. webOS dev jail mounts /sys/devices
