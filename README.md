@@ -2,13 +2,16 @@
 
 Native webOS POC app for the CMU TCP bridge.
 
+The package also installs `cmu_usbipd_webos`, a separate pure USB/IP exporter
+for devices physically plugged into the TV. It does not use the CMU TCP bridge.
+
 Philosophy:
 
 - webOS owns only the physical HID point: hidraw open/read/write, raw feature get/set execution requested by Windows, and local output pacing.
 - Windows CMU owns the map runtime and all USB-to-BT report translation.
 - The TCP protocol carries complete raw HID reports plus small metadata.
 - The app grabs matching `/dev/input/event*` nodes with `EVIOCGRAB` so the DS5 does not also drive webOS UI controls such as volume.
-- Controller input runs on its own hidraw reader thread with a 1 ms poll cadence and exact duplicate-report suppression; output/audio pacing and feature requests stay on the main bridge loop.
+- Controller input runs on its own hidraw reader thread with a 1 ms poll cadence and drains available reports. For the current latency test, exact duplicate reports are counted but still sent to Windows; output/audio pacing and feature requests stay on the main bridge loop.
 
 Default runtime:
 
@@ -16,7 +19,7 @@ Default runtime:
 cmu_bridge_test
 ```
 
-Built-in defaults are `host=192.168.0.200`, `port=48055`, Sony vendor `vid=0x054c`, known Sony controller products, `bt_address=a0:fa:9c:26:ac:d4`, and `any_hid=0` for the current POC network. Stale config `any_hid` is ignored, LG vendor `0x005d` is rejected, Luna `device/getStatus` is used for DualSense addresses, and Bluetooth `stopSniff` is sent before/after opening the controller. A small SDL status UI shows connection state, controller path, evdev grab count, input/output rates, feature failures, output failures, and paced queue depth.
+Built-in defaults are `host=192.168.0.200`, `port=48055`, Sony vendor `vid=0x054c`, known Sony controller products, `bt_address=a0:fa:9c:26:ac:d4`, and `any_hid=0` for the current POC network. Stale config `any_hid` is ignored, LG vendor `0x005d` is rejected, Luna `device/getStatus` is used for DualSense addresses, and Bluetooth `stopSniff` is sent before/after opening the controller. A small SDL status UI shows connection state, controller path, evdev grab count, 5-second input profiler rates, feature failures, output failures, and paced queue depth.
 
 Config can also be supplied through:
 
@@ -80,3 +83,17 @@ Required macOS/Linux host tools: `cmake`, `cpack`, `ares-package`, `rsync`, `pkg
 
 Required Windows host tools: `cmake`, `cpack`, `ninja`, `ares-package`, SDL2/SDL2_ttf for the target toolchain, and the webOS native SDK/NDK toolchain.
 Beanviser includes the webOS Ares packaging CLI, but not the native SDK/NDK compiler toolchain.
+
+Pure USB/IP exporter:
+
+```sh
+/media/developer/apps/usr/palm/applications/com.local.cmubridge/bin/cmu_usbipd_webos --list
+/media/developer/apps/usr/palm/applications/com.local.cmubridge/bin/cmu_usbipd_webos --port 3240
+```
+
+From Windows, attach a listed TV bus id:
+
+```powershell
+& "C:\Program Files\USBip\usbip.exe" list -r <tv-ip>
+& "C:\Program Files\USBip\usbip.exe" attach -r <tv-ip> -b <busid>
+```

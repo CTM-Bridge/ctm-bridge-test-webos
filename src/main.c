@@ -118,6 +118,10 @@ typedef struct {
     int evdev_grabs;
     int paced_depth;
     unsigned long input_total;
+    unsigned long input_poll_wakes_total;
+    unsigned long input_reads_total;
+    unsigned long input_duplicates_total;
+    unsigned long input_gap_count_total;
     unsigned long output_total;
     unsigned long input_fps;
     unsigned long output_fps;
@@ -130,6 +134,14 @@ typedef struct {
     unsigned int audio_latency;
     int audio94_override;
     double last_input_gap_ms;
+    double input_gap_sum_ms_total;
+    double input_profile_poll_hz;
+    double input_profile_read_hz;
+    double input_profile_sent_hz;
+    double input_profile_dup_hz;
+    double input_profile_gap_avg_ms;
+    double input_profile_gap_max_ms;
+    double input_gap_window_max_ms;
     uint64_t last_input_us;
     char message[160];
 } bridge_status_t;
@@ -295,13 +307,55 @@ static void status_note_input(double gap_ms) {
     pthread_mutex_lock(&g_status_mutex);
     g_status.input_total++;
     g_status.last_input_gap_ms = gap_ms;
+    if (gap_ms > 0.0) {
+        g_status.input_gap_sum_ms_total += gap_ms;
+        g_status.input_gap_count_total++;
+        if (gap_ms > g_status.input_gap_window_max_ms) {
+            g_status.input_gap_window_max_ms = gap_ms;
+        }
+    }
     g_status.last_input_us = now_us();
     pthread_mutex_unlock(&g_status_mutex);
 }
 
-static unsigned long status_input_total(void) {
+static void status_note_input_poll_wake(void) {
     pthread_mutex_lock(&g_status_mutex);
-    unsigned long value = g_status.input_total;
+    g_status.input_poll_wakes_total++;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_note_input_read(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.input_reads_total++;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_note_input_duplicate(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.input_duplicates_total++;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_get_input_totals(unsigned long *sent_total,
+                                    unsigned long *poll_total,
+                                    unsigned long *read_total,
+                                    unsigned long *dup_total,
+                                    unsigned long *gap_count_total,
+                                    double *gap_sum_ms_total) {
+    pthread_mutex_lock(&g_status_mutex);
+    if (sent_total) *sent_total = g_status.input_total;
+    if (poll_total) *poll_total = g_status.input_poll_wakes_total;
+    if (read_total) *read_total = g_status.input_reads_total;
+    if (dup_total) *dup_total = g_status.input_duplicates_total;
+    if (gap_count_total) *gap_count_total = g_status.input_gap_count_total;
+    if (gap_sum_ms_total) *gap_sum_ms_total = g_status.input_gap_sum_ms_total;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static double status_take_input_gap_window_max(void) {
+    pthread_mutex_lock(&g_status_mutex);
+    double value = g_status.input_gap_window_max_ms;
+    g_status.input_gap_window_max_ms = 0.0;
     pthread_mutex_unlock(&g_status_mutex);
     return value;
 }
@@ -324,6 +378,22 @@ static void status_set_counters(
     g_status.feature_fails = feature_fails;
     g_status.output_fails = output_fails;
     g_status.paced_drops = paced_drops;
+    pthread_mutex_unlock(&g_status_mutex);
+}
+
+static void status_set_input_profile(double poll_hz,
+                                     double read_hz,
+                                     double sent_hz,
+                                     double dup_hz,
+                                     double gap_avg_ms,
+                                     double gap_max_ms) {
+    pthread_mutex_lock(&g_status_mutex);
+    g_status.input_profile_poll_hz = poll_hz;
+    g_status.input_profile_read_hz = read_hz;
+    g_status.input_profile_sent_hz = sent_hz;
+    g_status.input_profile_dup_hz = dup_hz;
+    g_status.input_profile_gap_avg_ms = gap_avg_ms;
+    g_status.input_profile_gap_max_ms = gap_max_ms;
     pthread_mutex_unlock(&g_status_mutex);
 }
 
@@ -959,7 +1029,7 @@ static int apply_audio94_override(uint8_t *data, size_t len) {
 
 static void *input_thread_main(void *arg) {
     input_thread_ctx_t *ctx = (input_thread_ctx_t *)arg;
-    uint64_t last_input_us = 0;
+    uint64_t last_sent_us = 0;
     uint8_t last_report[MAX_REPORT];
     size_t last_report_len = 0;
     int have_last_report = 0;
@@ -977,13 +1047,14 @@ static void *input_thread_main(void *arg) {
             nfds = 2;
         }
 
-        int pr = poll(pfds, nfds, -1);
+        int pr = poll(pfds, nfds, 1);
         if (pr < 0) {
             if (errno == EINTR) continue;
             log_line("input poll failed errno=%d", errno);
             g_running = 0;
             break;
         }
+        if (pr == 0) continue;
         if (nfds > 1 && (pfds[1].revents & POLLIN)) break;
         if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             log_line("input hid poll issue revents=0x%x", pfds[0].revents);
@@ -991,32 +1062,35 @@ static void *input_thread_main(void *arg) {
             break;
         }
         if (!(pfds[0].revents & POLLIN)) continue;
+        status_note_input_poll_wake();
 
         for (;;) {
             uint8_t buf[MAX_REPORT];
             ssize_t n = read(ctx->hid->fd, buf, sizeof(buf));
             if (n > 0) {
                 uint64_t now = now_us();
-                double gap_ms = 0.0;
-                if (last_input_us != 0) {
-                    gap_ms = (double)(now - last_input_us) / 1000.0;
-                }
-                last_input_us = now;
+                status_note_input_read();
 
                 if (have_last_report &&
                     last_report_len == (size_t)n &&
                     memcmp(last_report, buf, (size_t)n) == 0) {
-                    continue;
+                    status_note_input_duplicate();
+                } else {
+                    memcpy(last_report, buf, (size_t)n);
+                    last_report_len = (size_t)n;
+                    have_last_report = 1;
                 }
-                memcpy(last_report, buf, (size_t)n);
-                last_report_len = (size_t)n;
-                have_last_report = 1;
 
+                double gap_ms = 0.0;
+                if (last_sent_us != 0) {
+                    gap_ms = (double)(now - last_sent_us) / 1000.0;
+                }
                 if (send_msg(ctx->sock, CMUB_MSG_INPUT_REPORT, CMUB_FLAG_OK, 0, buf, (size_t)n) != 0) {
                     log_line("input send failed");
                     g_running = 0;
                     break;
                 }
+                last_sent_us = now;
                 status_note_input(gap_ms);
                 continue;
             }
@@ -1207,11 +1281,11 @@ static void *ui_thread_main(void *arg) {
             if (ev.type == SDL_MOUSEBUTTONDOWN) {
                 int x = ev.button.x;
                 int y = ev.button.y;
-                if (y >= 360 && y <= 402) {
+                if (y >= 394 && y <= 436) {
                     if (x >= 520 && x <= 572) audio_latency_adjust(-0x10);
                     if (x >= 584 && x <= 636) audio_latency_adjust(0x10);
                 }
-                if (y >= 404 && y <= 440 && x >= 220 && x <= 476) {
+                if (y >= 438 && y <= 474 && x >= 220 && x <= 476) {
                     audio94_override_toggle();
                 }
             }
@@ -1236,34 +1310,40 @@ static void *ui_thread_main(void *arg) {
         ui_status_line(ren, font, 156, "Controller", line);
         snprintf(line, sizeof(line), "%s  %s", st.serial[0] ? st.serial : "-", st.hid_path[0] ? st.hid_path : "-");
         ui_status_line(ren, font, 190, "HID", line);
-        snprintf(line, sizeof(line), "grabbed=%d", st.evdev_grabs);
+        snprintf(line, sizeof(line), "poll %.1f  read %.1f",
+                 st.input_profile_poll_hz,
+                 st.input_profile_read_hz);
         ui_status_line(ren, font, 224, "webOS input", line);
-        snprintf(line, sizeof(line), "input=%lu/s output=%lu/s paced=%d", st.input_fps, st.output_fps, st.paced_depth);
-        ui_status_line(ren, font, 258, "Rates", line);
-        snprintf(line, sizeof(line), "last gap=%.3f ms age=%.1f ms total=%lu",
-                 st.last_input_gap_ms,
-                 st.last_input_us ? (double)(now_us() - st.last_input_us) / 1000.0 : 0.0,
-                 st.input_total);
-        ui_status_line(ren, font, 292, "Input", line);
+        snprintf(line, sizeof(line), "sent %.1f  dup %.1f",
+                 st.input_profile_sent_hz,
+                 st.input_profile_dup_hz);
+        ui_status_line(ren, font, 258, "Input send", line);
+        snprintf(line, sizeof(line), "output=%lu/s paced=%d grabbed=%d", st.output_fps, st.paced_depth, st.evdev_grabs);
+        ui_status_line(ren, font, 292, "Rates", line);
+        snprintf(line, sizeof(line), "avg %.1f max %.1f last %.1f",
+                 st.input_profile_gap_avg_ms,
+                 st.input_profile_gap_max_ms,
+                 st.last_input_gap_ms);
+        ui_status_line(ren, font, 326, "Gap ms", line);
         snprintf(line, sizeof(line), "features=%lu fails=%lu output_fails=%lu drops=%lu",
                  st.feature_gets, st.feature_fails, st.output_fails, st.paced_drops);
-        ui_status_line(ren, font, 326, "Issues", line);
+        ui_status_line(ren, font, 360, "Issues", line);
         snprintf(line, sizeof(line), "0x%02x  patched=%lu", st.audio_latency, st.latency_patches);
-        ui_status_line(ren, font, 360, "Latency", line);
+        ui_status_line(ren, font, 394, "Latency", line);
         SDL_SetRenderDrawColor(ren, 44, 54, 62, 255);
-        SDL_Rect minus = {520, 360, 52, 36};
-        SDL_Rect plus = {584, 360, 52, 36};
+        SDL_Rect minus = {520, 394, 52, 36};
+        SDL_Rect plus = {584, 394, 52, 36};
         SDL_RenderFillRect(ren, &minus);
         SDL_RenderFillRect(ren, &plus);
-        ui_text(ren, title_font, "-", 539, 360, (SDL_Color){245, 248, 250, 255});
-        ui_text(ren, title_font, "+", 602, 360, (SDL_Color){245, 248, 250, 255});
+        ui_text(ren, title_font, "-", 539, 394, (SDL_Color){245, 248, 250, 255});
+        ui_text(ren, title_font, "+", 602, 394, (SDL_Color){245, 248, 250, 255});
         snprintf(line, sizeof(line), "%s  patched=%lu", st.audio94_override ? "on" : "off", st.audio94_patches);
-        ui_status_line(ren, font, 404, "0x95->0x94", line);
+        ui_status_line(ren, font, 438, "0x95->0x94", line);
         SDL_SetRenderDrawColor(ren, st.audio94_override ? 52 : 44, st.audio94_override ? 128 : 54, st.audio94_override ? 84 : 62, 255);
-        SDL_Rect audio94 = {520, 404, 52, 36};
+        SDL_Rect audio94 = {520, 438, 52, 36};
         SDL_RenderFillRect(ren, &audio94);
-        ui_text(ren, font, st.audio94_override ? "on" : "off", 532, 412, (SDL_Color){245, 248, 250, 255});
-        ui_status_line(ren, font, 456, "Message", st.message[0] ? st.message : "-");
+        ui_text(ren, font, st.audio94_override ? "on" : "off", 532, 446, (SDL_Color){245, 248, 250, 255});
+        ui_status_line(ren, font, 490, "Message", st.message[0] ? st.message : "-");
 
         SDL_RenderPresent(ren);
         SDL_Delay(100);
@@ -1289,7 +1369,9 @@ int main(int argc, char **argv) {
     uint64_t last_status_us = now_us();
     unsigned long output_writes = 0, output_fails = 0;
     unsigned long feature_gets = 0, feature_fails = 0, paced_drops = 0;
-    unsigned long last_input = 0, last_output = 0;
+    unsigned long last_input = 0, last_input_poll = 0, last_input_read = 0, last_input_dup = 0;
+    unsigned long last_input_gap_count = 0, last_output = 0;
+    double last_input_gap_sum_ms = 0.0;
     pthread_t ui_thread;
     pthread_t input_thread;
     pthread_t stop_sniff_thread;
@@ -1529,10 +1611,29 @@ int main(int argc, char **argv) {
         if (now - last_status_us >= 5000000ull) {
             double window_s = (double)(now - last_status_us) / 1000000.0;
             if (window_s <= 0.0) window_s = 0.001;
-            unsigned long input_now = status_input_total();
+            unsigned long input_now = 0, input_poll_now = 0, input_read_now = 0, input_dup_now = 0;
+            unsigned long input_gap_count_now = 0;
+            double input_gap_sum_now = 0.0;
+            status_get_input_totals(&input_now,
+                                    &input_poll_now,
+                                    &input_read_now,
+                                    &input_dup_now,
+                                    &input_gap_count_now,
+                                    &input_gap_sum_now);
             unsigned long input_delta = input_now - last_input;
+            unsigned long input_poll_delta = input_poll_now - last_input_poll;
+            unsigned long input_read_delta = input_read_now - last_input_read;
+            unsigned long input_dup_delta = input_dup_now - last_input_dup;
+            unsigned long input_gap_count_delta = input_gap_count_now - last_input_gap_count;
+            double input_gap_sum_delta = input_gap_sum_now - last_input_gap_sum_ms;
             unsigned long output_delta = output_writes - last_output;
             double input_hz = (double)input_delta / window_s;
+            double input_poll_hz = (double)input_poll_delta / window_s;
+            double input_read_hz = (double)input_read_delta / window_s;
+            double input_dup_hz = (double)input_dup_delta / window_s;
+            double input_gap_avg_ms = input_gap_count_delta > 0 ?
+                input_gap_sum_delta / (double)input_gap_count_delta : 0.0;
+            double input_gap_max_ms = status_take_input_gap_window_max();
             double output_hz = (double)output_delta / window_s;
             log_line("summary window_s=%.3f input_hz=%.3f output_hz=%.3f paced_depth=%d feature_gets=%lu feature_fails=%lu output_fails=%lu paced_drops=%lu",
                      window_s,
@@ -1551,7 +1652,18 @@ int main(int argc, char **argv) {
                                 feature_fails,
                                 output_fails,
                                 paced_drops);
+            status_set_input_profile(input_poll_hz,
+                                     input_read_hz,
+                                     input_hz,
+                                     input_dup_hz,
+                                     input_gap_avg_ms,
+                                     input_gap_max_ms);
             last_input = input_now;
+            last_input_poll = input_poll_now;
+            last_input_read = input_read_now;
+            last_input_dup = input_dup_now;
+            last_input_gap_count = input_gap_count_now;
+            last_input_gap_sum_ms = input_gap_sum_now;
             last_output = output_writes;
             last_status_us = now;
         }
@@ -1573,8 +1685,10 @@ int main(int argc, char **argv) {
     release_evdev_grabs();
     status_set_tcp(0);
     status_set_hid(NULL);
+    unsigned long final_input = 0;
+    status_get_input_totals(&final_input, NULL, NULL, NULL, NULL, NULL);
     log_line("final input=%lu output=%lu feature_gets=%lu feature_fails=%lu output_fails=%lu paced_drops=%lu",
-             status_input_total(), output_writes, feature_gets, feature_fails, output_fails, paced_drops);
+             final_input, output_writes, feature_gets, feature_fails, output_fails, paced_drops);
     if (ui_thread_started) pthread_join(ui_thread, NULL);
     return 0;
 }

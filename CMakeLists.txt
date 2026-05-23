@@ -12,6 +12,19 @@ add_executable(cmu_bridge_test
   src/main.c
 )
 
+add_executable(cmu_usbipd_webos
+  src/usbip_exporter.c
+)
+
+# USB-HID bridge for the Steam Puck (or any /dev/hidrawN device) over TCP.
+# No SDL, no UI -- pure POSIX. Same cmub_ protocol as main.c so the Windows
+# side only needs a different physical backend pointing at this listener.
+add_executable(cmu_hidraw_bridge
+  src/hidraw_bridge.c
+)
+target_include_directories(cmu_hidraw_bridge PRIVATE src)
+target_link_libraries(cmu_hidraw_bridge PRIVATE pthread)
+
 target_include_directories(cmu_bridge_test PRIVATE
   src
   ${SDL2_INCLUDE_DIRS}
@@ -31,10 +44,14 @@ target_link_libraries(cmu_bridge_test PRIVATE
   ${SDL2_TTF_LIBRARIES}
 )
 
+target_link_libraries(cmu_usbipd_webos PRIVATE
+  pthread
+)
+
 install(FILES deploy/webos/appinfo.json DESTINATION .)
 install(FILES "${CMAKE_SOURCE_DIR}/icon.png" DESTINATION . OPTIONAL)
 install(FILES "${CMAKE_SOURCE_DIR}/assets/font.ttf" DESTINATION assets)
-install(TARGETS cmu_bridge_test DESTINATION bin)
+install(TARGETS cmu_bridge_test cmu_usbipd_webos cmu_hidraw_bridge DESTINATION bin)
 
 set(CPACK_PACKAGE_NAME "com.local.cmubridge")
 set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}_${PROJECT_VERSION}_arm")
