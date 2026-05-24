@@ -515,19 +515,34 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
     if (!data || !settings || len < 12 || (data[0] != 0x36 && data[0] != 0x32)) return 0;
 
     int patched = 0;
-    int saw_state = 0;
-    size_t state_end = 0;
     size_t pos = 2;
     size_t limit = len - 4;
     uint8_t audio_block = ds5_audio_block_for_mode(settings->audio_mode);
     uint8_t latency = (uint8_t)settings->latency_ms;
     uint8_t headset_volume = ds5_volume_raw_byte(settings->headset_volume_percent);
     uint8_t speaker_volume = ds5_volume_raw_byte(settings->speaker_volume_percent);
-    uint8_t patch_byte = (uint8_t)(((settings->ds5_patch_high_nibble & 0x0fu) << 4) |
-                                   (settings->ds5_patch_low_nibble & 0x0fu));
-    uint8_t patch2_byte = (uint8_t)(((settings->ds5_patch2_high_nibble & 0x0fu) << 4) |
-                                    (settings->ds5_patch2_low_nibble & 0x0fu));
+    uint8_t target_headset_volume = 0;
+    uint8_t target_speaker_volume = 0;
+    uint8_t target_audio_flags = 0;
     if (latency < 20) latency = 20;
+
+    switch (settings->audio_mode) {
+        case TV_BRIDGE_AUDIO_HEADSET:
+            target_headset_volume = headset_volume;
+            break;
+        case TV_BRIDGE_AUDIO_SPEAKER:
+            target_speaker_volume = speaker_volume;
+            target_audio_flags = 0x30;
+            break;
+        case TV_BRIDGE_AUDIO_BOTH:
+            target_headset_volume = headset_volume;
+            target_speaker_volume = speaker_volume;
+            target_audio_flags = 0x30;
+            break;
+        case TV_BRIDGE_AUDIO_OFF:
+        default:
+            break;
+    }
 
     while (pos + 2 <= limit) {
         uint8_t block_id = data[pos];
@@ -536,22 +551,18 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
         if (block_id == 0 && payload_len == 0) break;
         if (block_len > limit - pos) break;
 
-        if (block_id == 0x90 && payload_len >= 6) {
-            saw_state = 1;
-            state_end = pos + block_len;
-            uint8_t dsx_prefix[] = { patch_byte, patch2_byte };
-            for (size_t i = 0; i < sizeof(dsx_prefix); ++i) {
-                if (data[pos + 2 + i] != dsx_prefix[i]) {
-                    data[pos + 2 + i] = dsx_prefix[i];
-                    patched = 1;
-                }
-            }
-            if (data[pos + 6] != headset_volume) {
-                data[pos + 6] = headset_volume;
+        if (block_id == 0x90 && payload_len >= 8) {
+            /* Only patch confirmed audio fields; preserve effect/rumble state bytes. */
+            if (data[pos + 6] != target_headset_volume) {
+                data[pos + 6] = target_headset_volume;
                 patched = 1;
             }
-            if (data[pos + 7] != speaker_volume) {
-                data[pos + 7] = speaker_volume;
+            if (data[pos + 7] != target_speaker_volume) {
+                data[pos + 7] = target_speaker_volume;
+                patched = 1;
+            }
+            if (data[pos + 9] != target_audio_flags) {
+                data[pos + 9] = target_audio_flags;
                 patched = 1;
             }
         } else if ((block_id == 0x93 || block_id == 0x94 || block_id == 0x95 || block_id == 0x96) && audio_block != 0) {
@@ -581,21 +592,6 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
             }
         }
         pos += block_len;
-    }
-
-    if (settings->audio_mode == TV_BRIDGE_AUDIO_OFF && saw_state && len >= 142) {
-        size_t idle_len = 142;
-        size_t keep = state_end;
-        if (data[0] != 0x32) {
-            data[0] = 0x32;
-            patched = 1;
-        }
-        if (keep < idle_len - 4) {
-            memset(data + keep, 0, (idle_len - 4) - keep);
-            patched = 1;
-        }
-        *len_io = idle_len;
-        len = idle_len;
     }
 
     if (patched) sign_bt_output_report(data, len);
