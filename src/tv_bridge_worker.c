@@ -95,7 +95,9 @@ struct tv_bridge_worker {
     int hid_fd;
     int wake_pipe[2];
     pthread_mutex_t send_mutex;
+    pthread_mutex_t settings_mutex;
     uint32_t send_sequence;
+    tv_bridge_worker_settings_t settings;
     evdev_grab_t evdev_grabs[MAX_EVDEV_GRABS];
     int evdev_grab_count;
 };
@@ -430,10 +432,151 @@ static void queue_paced(queued_report_t *q, int *head, int *count,
     (*count)++;
 }
 
+static uint32_t crc32_step(uint32_t crc, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+static void sign_bt_output_report(uint8_t *data, size_t len)
+{
+    if (!data || len < 8) return;
+    uint8_t seed = 0xa2;
+    uint32_t crc = crc32_step(0xffffffffu, &seed, 1);
+    crc = ~crc32_step(crc, data, len - 4);
+    data[len - 4] = (uint8_t)(crc & 0xffu);
+    data[len - 3] = (uint8_t)((crc >> 8) & 0xffu);
+    data[len - 2] = (uint8_t)((crc >> 16) & 0xffu);
+    data[len - 1] = (uint8_t)((crc >> 24) & 0xffu);
+}
+
+static tv_bridge_worker_settings_t copy_settings(tv_bridge_worker_t *w)
+{
+    tv_bridge_worker_settings_t settings;
+    memset(&settings, 0, sizeof(settings));
+    if (!w) return settings;
+    pthread_mutex_lock(&w->settings_mutex);
+    settings = w->settings;
+    pthread_mutex_unlock(&w->settings_mutex);
+    return settings;
+}
+
+static uint8_t ds5_audio_block_for_mode(tv_bridge_audio_mode_t mode)
+{
+    switch (mode) {
+        case TV_BRIDGE_AUDIO_SPEAKER: return 0x93;
+        case TV_BRIDGE_AUDIO_HEADSET: return 0x96;
+        case TV_BRIDGE_AUDIO_BOTH: return 0x95;
+        case TV_BRIDGE_AUDIO_OFF:
+        default: return 0x00;
+    }
+}
+
+static int apply_ds5_settings(uint8_t *data, size_t len,
+                              const tv_bridge_worker_settings_t *settings)
+{
+    if (!data || !settings || len < 12 || data[0] != 0x36) return 0;
+    if (settings->audio_mode == TV_BRIDGE_AUDIO_OFF) return 1;
+
+    int patched = 0;
+    size_t pos = 2;
+    size_t limit = len - 4;
+    uint8_t audio_block = ds5_audio_block_for_mode(settings->audio_mode);
+    uint8_t latency = (uint8_t)settings->latency_ms;
+    if (latency < 20) latency = 20;
+
+    while (pos + 2 <= limit) {
+        uint8_t block_id = data[pos];
+        size_t payload_len = data[pos + 1];
+        size_t block_len = payload_len + 2;
+        if (block_id == 0 && payload_len == 0) break;
+        if (block_len > limit - pos) break;
+
+        if ((block_id == 0x93 || block_id == 0x95 || block_id == 0x96) && audio_block != 0) {
+            if (data[pos] != audio_block) {
+                data[pos] = audio_block;
+                patched = 1;
+            }
+        } else if (block_id == 0x91 && payload_len >= 6) {
+            for (size_t i = 3; i <= 7; ++i) {
+                if (data[pos + i] != latency) {
+                    data[pos + i] = latency;
+                    patched = 1;
+                }
+            }
+        } else if (block_id == 0x92 && payload_len >= 2 && settings->haptics_gain < 5) {
+            unsigned int gain = settings->haptics_gain;
+            for (size_t i = 2; i < block_len; ++i) {
+                int sample = (int)(int8_t)data[pos + i];
+                int scaled = (sample * (int)gain) / 5;
+                if (scaled < -128) scaled = -128;
+                if (scaled > 127) scaled = 127;
+                uint8_t value = (uint8_t)(int8_t)scaled;
+                if (data[pos + i] != value) {
+                    data[pos + i] = value;
+                    patched = 1;
+                }
+            }
+        }
+        pos += block_len;
+    }
+
+    if (patched) sign_bt_output_report(data, len);
+    return 0;
+}
+
+static uint8_t ds4_mode_byte_for_mode(tv_bridge_audio_mode_t mode)
+{
+    switch (mode) {
+        case TV_BRIDGE_AUDIO_SPEAKER: return 0xa8;
+        case TV_BRIDGE_AUDIO_HEADSET: return 0x28;
+        case TV_BRIDGE_AUDIO_BOTH: return 0xb8;
+        case TV_BRIDGE_AUDIO_OFF:
+        default: return 0x00;
+    }
+}
+
+static int apply_ds4_settings(uint8_t *data, size_t len,
+                              const tv_bridge_worker_settings_t *settings)
+{
+    if (!data || !settings || len < 12 || data[0] != 0x15) return 0;
+    if (settings->audio_mode == TV_BRIDGE_AUDIO_OFF) return 1;
+
+    uint8_t mode = ds4_mode_byte_for_mode(settings->audio_mode);
+    if (mode != 0 && len > 6 && data[2] != mode) {
+        data[2] = mode;
+        sign_bt_output_report(data, len);
+    }
+    return 0;
+}
+
+static int apply_output_settings(tv_bridge_worker_t *w, uint8_t *data, size_t len)
+{
+    tv_bridge_worker_settings_t settings = copy_settings(w);
+    if (settings.kind == TV_BRIDGE_KIND_DS5) {
+        return apply_ds5_settings(data, len, &settings);
+    }
+    if (settings.kind == TV_BRIDGE_KIND_DS4) {
+        return apply_ds4_settings(data, len, &settings);
+    }
+    return 0;
+}
+
 static int hid_write_report(tv_bridge_worker_t *w, const uint8_t *data, size_t len)
 {
     if (!w || w->hid_fd < 0 || !data || len == 0) return -1;
-    ssize_t n = write(w->hid_fd, data, len);
+    uint8_t patched[MAX_REPORT];
+    if (len > sizeof(patched)) return -1;
+    memcpy(patched, data, len);
+    if (apply_output_settings(w, patched, len)) {
+        return 0;
+    }
+    ssize_t n = write(w->hid_fd, patched, len);
     return n == (ssize_t)len ? 0 : -1;
 }
 
@@ -671,14 +814,26 @@ int tv_bridge_worker_start(tv_bridge_worker_t **out, const tv_bridge_worker_conf
     w->wake_pipe[1] = -1;
     for (int i = 0; i < MAX_EVDEV_GRABS; ++i) w->evdev_grabs[i].fd = -1;
     pthread_mutex_init(&w->send_mutex, NULL);
+    pthread_mutex_init(&w->settings_mutex, NULL);
+    w->settings = cfg->settings;
 
     if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
+        pthread_mutex_destroy(&w->settings_mutex);
         pthread_mutex_destroy(&w->send_mutex);
         free(w);
         return -1;
     }
     *out = w;
     return 0;
+}
+
+void tv_bridge_worker_update_settings(tv_bridge_worker_t *w,
+                                      const tv_bridge_worker_settings_t *settings)
+{
+    if (!w || !settings) return;
+    pthread_mutex_lock(&w->settings_mutex);
+    w->settings = *settings;
+    pthread_mutex_unlock(&w->settings_mutex);
 }
 
 void tv_bridge_worker_stop(tv_bridge_worker_t *w)
@@ -695,6 +850,7 @@ void tv_bridge_worker_stop(tv_bridge_worker_t *w)
     if (w->wake_pipe[0] >= 0) close(w->wake_pipe[0]);
     if (w->wake_pipe[1] >= 0) close(w->wake_pipe[1]);
     release_evdev_grabs(w);
+    pthread_mutex_destroy(&w->settings_mutex);
     pthread_mutex_destroy(&w->send_mutex);
     free(w);
 }

@@ -113,6 +113,11 @@ typedef struct {
     tv_bridge_worker_t *worker;
 } bridge_session_t;
 
+typedef struct {
+    char key[96];
+    tv_bridge_worker_settings_t settings;
+} ui_device_settings_t;
+
 static SDL_Window *g_window;
 static SDL_Renderer *g_renderer;
 static SDL_Texture *g_texture;
@@ -122,9 +127,11 @@ static lv_draw_sdl_drv_param_t g_sdl_param;
 
 static lv_obj_t *g_device_list;
 static lv_obj_t *g_status_label;
-static lv_obj_t *g_detail_label;
+static lv_obj_t *g_detail_panel;
 static lv_obj_t *g_log_area;
 static lv_obj_t *g_debug_button_label;
+static lv_obj_t *g_latency_value_label;
+static lv_obj_t *g_haptics_value_label;
 static lv_obj_t *g_row_buttons[MAX_DEVICES];
 static lv_obj_t *g_plug_labels[MAX_DEVICES];
 static lv_obj_t *g_expand_labels[MAX_DEVICES];
@@ -138,6 +145,8 @@ static char g_expanded_keys[MAX_DEVICES][96];
 static int g_expanded_key_count;
 static bridge_session_t g_sessions[MAX_SESSIONS];
 static int g_session_count;
+static ui_device_settings_t g_settings[MAX_DEVICES];
+static int g_settings_count;
 static pid_t g_usbip_exporter_pid = -1;
 static char g_agent_host[64];
 static int g_agent_port = CMU_AGENT_PORT;
@@ -162,6 +171,8 @@ static bool g_pointer_down;
 
 static void render_device_list(void);
 static const char *bridge_kind_for_item(const logical_device_t *item);
+static int session_index_for_key(const char *key);
+static void update_details(void);
 
 static void log_append(const char *fmt, ...)
 {
@@ -690,68 +701,268 @@ static void update_row_styles(void)
     }
 }
 
-static void appendf(char *dst, size_t dst_len, size_t *used, const char *fmt, ...)
+static const char *audio_mode_name(tv_bridge_audio_mode_t mode)
 {
-    if (*used >= dst_len) {
-        return;
+    switch (mode) {
+        case TV_BRIDGE_AUDIO_SPEAKER: return "Speaker";
+        case TV_BRIDGE_AUDIO_HEADSET: return "Headset";
+        case TV_BRIDGE_AUDIO_BOTH: return "Speaker + headset";
+        case TV_BRIDGE_AUDIO_OFF:
+        default: return "Off";
     }
-    va_list ap;
-    va_start(ap, fmt);
-    int written = vsnprintf(dst + *used, dst_len - *used, fmt, ap);
-    va_end(ap);
-    if (written <= 0) {
-        return;
+}
+
+static tv_bridge_worker_settings_t default_settings_for_item(const logical_device_t *item)
+{
+    tv_bridge_worker_settings_t settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.kind = TV_BRIDGE_KIND_HID;
+    settings.audio_mode = TV_BRIDGE_AUDIO_OFF;
+    settings.latency_ms = 96;
+    settings.haptics_gain = 5;
+
+    const char *kind = bridge_kind_for_item(item);
+    if (strcmp(kind, "ds5") == 0) {
+        settings.kind = TV_BRIDGE_KIND_DS5;
+    } else if (strcmp(kind, "ds4") == 0) {
+        settings.kind = TV_BRIDGE_KIND_DS4;
+        settings.haptics_gain = 0;
     }
-    size_t add = (size_t)written;
-    if (add >= dst_len - *used) {
-        *used = dst_len - 1;
-    } else {
-        *used += add;
+    return settings;
+}
+
+static tv_bridge_worker_settings_t *settings_for_item(const logical_device_t *item)
+{
+    if (!item) return NULL;
+    for (int i = 0; i < g_settings_count; ++i) {
+        if (strcmp(g_settings[i].key, item->key) == 0) {
+            return &g_settings[i].settings;
+        }
     }
+    if (g_settings_count >= MAX_DEVICES) {
+        return NULL;
+    }
+    snprintf(g_settings[g_settings_count].key, sizeof(g_settings[0].key), "%s", item->key);
+    g_settings[g_settings_count].settings = default_settings_for_item(item);
+    return &g_settings[g_settings_count++].settings;
+}
+
+static void apply_settings_to_session(const logical_device_t *item)
+{
+    tv_bridge_worker_settings_t *settings = settings_for_item(item);
+    if (!item || !settings) return;
+    int session = session_index_for_key(item->key);
+    if (session >= 0 && g_sessions[session].worker) {
+        tv_bridge_worker_update_settings(g_sessions[session].worker, settings);
+    }
+}
+
+static lv_obj_t *detail_label(lv_obj_t *parent, const char *text, int x, int y, int w,
+                              const lv_font_t *font, lv_color_t color)
+{
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, text && text[0] ? text : "-");
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(label, w);
+    lv_obj_set_pos(label, x, y);
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_style_text_color(label, color, 0);
+    lv_obj_set_style_text_line_space(label, 4, 0);
+    return label;
+}
+
+static void audio_mode_cb(lv_event_t *event)
+{
+    int mode = (int)(intptr_t)lv_event_get_user_data(event);
+    if (g_selected_index < 0 || g_selected_index >= g_devices.count) return;
+    logical_device_t *item = &g_devices.items[g_selected_index];
+    tv_bridge_worker_settings_t *settings = settings_for_item(item);
+    if (!settings) return;
+    settings->audio_mode = (tv_bridge_audio_mode_t)mode;
+    apply_settings_to_session(item);
+    log_append("%s audio output %s", item->name, audio_mode_name(settings->audio_mode));
+    update_details();
+}
+
+static void slider_cb(lv_event_t *event)
+{
+    int which = (int)(intptr_t)lv_event_get_user_data(event);
+    if (g_selected_index < 0 || g_selected_index >= g_devices.count) return;
+    logical_device_t *item = &g_devices.items[g_selected_index];
+    tv_bridge_worker_settings_t *settings = settings_for_item(item);
+    if (!settings) return;
+
+    lv_obj_t *slider = lv_event_get_target(event);
+    int value = (int)lv_slider_get_value(slider);
+    char text[32];
+    if (which == 1) {
+        settings->latency_ms = (unsigned int)value;
+        snprintf(text, sizeof(text), "%d ms", value);
+        if (g_latency_value_label) lv_label_set_text(g_latency_value_label, text);
+    } else if (which == 2) {
+        settings->haptics_gain = (unsigned int)value;
+        snprintf(text, sizeof(text), "%d", value);
+        if (g_haptics_value_label) lv_label_set_text(g_haptics_value_label, text);
+    }
+    apply_settings_to_session(item);
+}
+
+static int detail_add_identity(lv_obj_t *parent, const logical_device_t *item, int y, int width)
+{
+    char line[256];
+    snprintf(line, sizeof(line), "Transport %s   VID:PID %s:%s   State %s",
+             bus_label(item->bus),
+             item->vid[0] ? item->vid : "----",
+             item->pid[0] ? item->pid : "----",
+             item->plugged ? "plugged" : "not plugged");
+    detail_label(parent, line, 0, y, width, &lv_font_montserrat_14, lv_color_hex(0xc7d4dc));
+    y += 32;
+    snprintf(line, sizeof(line), "MAC %s   USB busid %s",
+             item->mac[0] ? item->mac : "-",
+             item->usb_busid[0] ? item->usb_busid : "-");
+    detail_label(parent, line, 0, y, width, &lv_font_montserrat_14, lv_color_hex(0x9fb2bd));
+    return y + 38;
+}
+
+static int detail_add_audio_modes(lv_obj_t *parent, const tv_bridge_worker_settings_t *settings,
+                                  int y, int width)
+{
+    detail_label(parent, "Audio output", 0, y, width, &lv_font_montserrat_16, lv_color_hex(0xf5f8fa));
+    y += 30;
+
+    const char *labels[] = {"Off", "Speaker", "Headset", "Both"};
+    const int modes[] = {
+        TV_BRIDGE_AUDIO_OFF,
+        TV_BRIDGE_AUDIO_SPEAKER,
+        TV_BRIDGE_AUDIO_HEADSET,
+        TV_BRIDGE_AUDIO_BOTH
+    };
+    int gap = 8;
+    int button_w = (width - gap * 3) / 4;
+    if (button_w < 82) button_w = 82;
+    for (int i = 0; i < 4; ++i) {
+        bool selected = settings && settings->audio_mode == (tv_bridge_audio_mode_t)modes[i];
+        lv_obj_t *button = lv_btn_create(parent);
+        lv_obj_set_pos(button, i * (button_w + gap), y);
+        lv_obj_set_size(button, button_w, 38);
+        lv_obj_set_style_radius(button, 6, 0);
+        lv_obj_set_style_bg_color(button, selected ? lv_color_hex(0x0f766e) : lv_color_hex(0x1f2933), 0);
+        lv_obj_set_style_bg_color(button, lv_color_hex(0x0d9488), LV_STATE_PRESSED);
+        lv_obj_add_event_cb(button, audio_mode_cb, LV_EVENT_CLICKED, (void *)(intptr_t)modes[i]);
+        if (lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), button);
+
+        lv_obj_t *label = lv_label_create(button);
+        lv_label_set_text(label, labels[i]);
+        lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
+        lv_obj_center(label);
+    }
+    return y + 58;
+}
+
+static int detail_add_slider(lv_obj_t *parent, const char *label_text, int value, int min, int max,
+                             int y, int width, int which)
+{
+    detail_label(parent, label_text, 0, y, width - 90, &lv_font_montserrat_16, lv_color_hex(0xf5f8fa));
+    char value_text[32];
+    snprintf(value_text, sizeof(value_text), which == 1 ? "%d ms" : "%d", value);
+    lv_obj_t *value_label = detail_label(parent, value_text, width - 84, y, 84,
+                                         &lv_font_montserrat_16, lv_color_hex(0x7dd3fc));
+    if (which == 1) g_latency_value_label = value_label;
+    if (which == 2) g_haptics_value_label = value_label;
+    y += 34;
+
+    lv_obj_t *slider = lv_slider_create(parent);
+    lv_obj_set_pos(slider, 0, y);
+    lv_obj_set_size(slider, width, 22);
+    lv_slider_set_range(slider, min, max);
+    lv_slider_set_value(slider, value, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0x1f2933), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0x38bdf8), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0xe0f2fe), LV_PART_KNOB);
+    lv_obj_add_event_cb(slider, slider_cb, LV_EVENT_VALUE_CHANGED, (void *)(intptr_t)which);
+    if (lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), slider);
+    return y + 48;
+}
+
+static void build_generic_detail(lv_obj_t *parent, const logical_device_t *item, int width)
+{
+    int y = 0;
+    detail_label(parent, item->name, 0, y, width, &lv_font_montserrat_20, lv_color_hex(0xf5f8fa));
+    y += 38;
+    y = detail_add_identity(parent, item, y, width);
+    detail_label(parent, "Interfaces", 0, y, width, &lv_font_montserrat_16, lv_color_hex(0xf5f8fa));
+    y += 30;
+    for (int i = 0; i < item->device_count; ++i) {
+        int scan_index = item->device_indices[i];
+        if (scan_index < 0 || scan_index >= g_scan.count) continue;
+        const device_info_t *dev = &g_scan.devices[scan_index];
+        char line[384];
+        snprintf(line, sizeof(line), "d%d  %s  %s  %dB  %s",
+                 i + 1,
+                 dev->hidraw[0] ? dev->hidraw : dev->node,
+                 dev->readable ? (dev->writable ? "rw" : "ro") : "sys",
+                 dev->report_descriptor_bytes,
+                 dev->inputs[0] ? dev->inputs : "-");
+        detail_label(parent, line, 0, y, width, &lv_font_montserrat_14, lv_color_hex(0xc7d4dc));
+        y += 28;
+    }
+}
+
+static void build_ds4_detail(lv_obj_t *parent, const logical_device_t *item,
+                             tv_bridge_worker_settings_t *settings, int width)
+{
+    int y = 0;
+    detail_label(parent, "Sony DS4 Controller", 0, y, width, &lv_font_montserrat_20, lv_color_hex(0xf5f8fa));
+    y += 38;
+    y = detail_add_identity(parent, item, y, width);
+    y = detail_add_audio_modes(parent, settings, y, width);
+    detail_label(parent, "Outgoing BT audio reports are patched immediately while plugged.",
+                 0, y, width, &lv_font_montserrat_14, lv_color_hex(0x9fb2bd));
+}
+
+static void build_ds5_detail(lv_obj_t *parent, const logical_device_t *item,
+                             tv_bridge_worker_settings_t *settings, int width)
+{
+    int y = 0;
+    detail_label(parent, "Sony DS5 Controller", 0, y, width, &lv_font_montserrat_20, lv_color_hex(0xf5f8fa));
+    y += 38;
+    y = detail_add_identity(parent, item, y, width);
+    y = detail_add_audio_modes(parent, settings, y, width);
+    y = detail_add_slider(parent, "Latency", (int)settings->latency_ms, 20, 255, y, width, 1);
+    y = detail_add_slider(parent, "Haptics gain", (int)settings->haptics_gain, 0, 5, y, width, 2);
+    detail_label(parent, "Outgoing BT timing and haptics blocks are patched immediately while plugged.",
+                 0, y, width, &lv_font_montserrat_14, lv_color_hex(0x9fb2bd));
 }
 
 static void update_details(void)
 {
+    if (!g_detail_panel) return;
+    lv_obj_clean(g_detail_panel);
+    g_latency_value_label = NULL;
+    g_haptics_value_label = NULL;
+
     if (g_selected_index < 0 || g_selected_index >= g_devices.count) {
-        lv_label_set_text(g_detail_label, "No device selected\n\nClick a row to select a device.");
+        detail_label(g_detail_panel, "No device selected", 0, 0, lv_obj_get_width(g_detail_panel),
+                     &lv_font_montserrat_20, lv_color_hex(0xf5f8fa));
+        detail_label(g_detail_panel, "Click a row to select a device.",
+                     0, 42, lv_obj_get_width(g_detail_panel),
+                     &lv_font_montserrat_14, lv_color_hex(0x9fb2bd));
         return;
     }
 
-    const logical_device_t *item = &g_devices.items[g_selected_index];
-    char details[2048];
-    size_t used = 0;
-    details[0] = '\0';
+    logical_device_t *item = &g_devices.items[g_selected_index];
+    tv_bridge_worker_settings_t *settings = settings_for_item(item);
+    int width = lv_obj_get_width(g_detail_panel);
+    if (width < 320) width = 520;
 
-    appendf(details, sizeof(details), &used,
-            "%s\n\nTransport  %s\nIdentity   %s:%s\nMAC       %s\nUSB busid %s\nState      %s\nInterfaces %d\n\n",
-            item->name,
-            bus_label(item->bus),
-            item->vid[0] ? item->vid : "----",
-            item->pid[0] ? item->pid : "----",
-            item->mac[0] ? item->mac : "-",
-            item->usb_busid[0] ? item->usb_busid : "-",
-            item->plugged ? "plugged request" : "not plugged",
-            item->device_count);
-
-    for (int i = 0; i < item->device_count; ++i) {
-        int scan_index = item->device_indices[i];
-        if (scan_index < 0 || scan_index >= g_scan.count) {
-            continue;
-        }
-        const device_info_t *dev = &g_scan.devices[scan_index];
-        appendf(details, sizeof(details), &used,
-                "%s  %s  %dB  %s\n"
-                "  MAC %s\n"
-                "  %s\n",
-                dev->node,
-                dev->readable ? (dev->writable ? "rw" : "ro") : "sys",
-                dev->report_descriptor_bytes,
-                dev->inputs[0] ? dev->inputs : "-",
-                dev->mac[0] ? dev->mac : "-",
-                dev->events[0] ? dev->events : dev->phys);
+    const char *kind = bridge_kind_for_item(item);
+    if (strcmp(kind, "ds5") == 0 && settings) {
+        build_ds5_detail(g_detail_panel, item, settings, width);
+    } else if (strcmp(kind, "ds4") == 0 && settings) {
+        build_ds4_detail(g_detail_panel, item, settings, width);
+    } else {
+        build_generic_detail(g_detail_panel, item, width);
     }
-
-    lv_label_set_text(g_detail_label, details);
 }
 
 static int run_child_wait(char *const argv[])
@@ -1127,6 +1338,10 @@ static bool plug_in_item(logical_device_t *item)
         snprintf(cfg.bt_address, sizeof(cfg.bt_address), "%s", item->mac);
         cfg.vid = (unsigned int)strtoul(item->vid, NULL, 16);
         cfg.pid = (unsigned int)strtoul(item->pid, NULL, 16);
+        tv_bridge_worker_settings_t *settings = settings_for_item(item);
+        if (settings) {
+            cfg.settings = *settings;
+        }
         if (tv_bridge_worker_start(&worker, &cfg) != 0) {
             log_append("TV bridge worker start failed");
             snprintf(cmd, sizeof(cmd), "BRIDGE_STOP %s", busid);
@@ -1633,14 +1848,13 @@ static void build_ui(int width, int height)
     lv_obj_set_style_text_color(detail_title, lv_color_hex(0xf5f8fa), 0);
     lv_obj_set_pos(detail_title, 0, 0);
 
-    g_detail_label = lv_label_create(right);
-    lv_label_set_long_mode(g_detail_label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(g_detail_label, right_w - 28);
-    lv_obj_set_style_text_font(g_detail_label, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(g_detail_label, lv_color_hex(0xd6e1e8), 0);
-    lv_obj_set_style_text_line_space(g_detail_label, 6, 0);
-    lv_label_set_text(g_detail_label, "No device selected");
-    lv_obj_set_pos(g_detail_label, 0, 44);
+    g_detail_panel = lv_obj_create(right);
+    lv_obj_set_pos(g_detail_panel, 0, 44);
+    lv_obj_set_size(g_detail_panel, right_w - 28, content_h - 292);
+    lv_obj_set_style_bg_opa(g_detail_panel, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(g_detail_panel, 0, 0);
+    lv_obj_set_style_pad_all(g_detail_panel, 0, 0);
+    lv_obj_set_scrollbar_mode(g_detail_panel, LV_SCROLLBAR_MODE_AUTO);
 
     g_log_area = lv_textarea_create(right);
     lv_obj_set_pos(g_log_area, 0, content_h - 230);
