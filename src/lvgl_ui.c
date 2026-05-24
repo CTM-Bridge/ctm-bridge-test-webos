@@ -116,6 +116,8 @@ typedef struct {
 typedef struct {
     char key[96];
     tv_bridge_worker_settings_t settings;
+    unsigned int headset_volume_percent;
+    unsigned int speaker_volume_percent;
 } ui_device_settings_t;
 
 static SDL_Window *g_window;
@@ -132,6 +134,8 @@ static lv_obj_t *g_log_area;
 static lv_obj_t *g_debug_button_label;
 static lv_obj_t *g_latency_value_label;
 static lv_obj_t *g_haptics_value_label;
+static lv_obj_t *g_headset_volume_value_label;
+static lv_obj_t *g_speaker_volume_value_label;
 static lv_obj_t *g_row_buttons[MAX_DEVICES];
 static lv_obj_t *g_plug_labels[MAX_DEVICES];
 static lv_obj_t *g_expand_labels[MAX_DEVICES];
@@ -719,24 +723,28 @@ static tv_bridge_worker_settings_t default_settings_for_item(const logical_devic
     settings.kind = TV_BRIDGE_KIND_HID;
     settings.audio_mode = TV_BRIDGE_AUDIO_OFF;
     settings.latency_ms = 96;
-    settings.haptics_gain = 5;
+    settings.haptics_gain_centi = 100;
+    settings.headset_volume_percent = 100;
+    settings.speaker_volume_percent = 100;
 
     const char *kind = bridge_kind_for_item(item);
     if (strcmp(kind, "ds5") == 0) {
         settings.kind = TV_BRIDGE_KIND_DS5;
+        settings.headset_volume_percent = 0x4d;
+        settings.speaker_volume_percent = 0x41;
     } else if (strcmp(kind, "ds4") == 0) {
         settings.kind = TV_BRIDGE_KIND_DS4;
-        settings.haptics_gain = 0;
+        settings.haptics_gain_centi = 0;
     }
     return settings;
 }
 
-static tv_bridge_worker_settings_t *settings_for_item(const logical_device_t *item)
+static ui_device_settings_t *ui_record_for_item(const logical_device_t *item)
 {
     if (!item) return NULL;
     for (int i = 0; i < g_settings_count; ++i) {
         if (strcmp(g_settings[i].key, item->key) == 0) {
-            return &g_settings[i].settings;
+            return &g_settings[i];
         }
     }
     if (g_settings_count >= MAX_DEVICES) {
@@ -744,7 +752,17 @@ static tv_bridge_worker_settings_t *settings_for_item(const logical_device_t *it
     }
     snprintf(g_settings[g_settings_count].key, sizeof(g_settings[0].key), "%s", item->key);
     g_settings[g_settings_count].settings = default_settings_for_item(item);
-    return &g_settings[g_settings_count++].settings;
+    g_settings[g_settings_count].headset_volume_percent =
+        g_settings[g_settings_count].settings.headset_volume_percent;
+    g_settings[g_settings_count].speaker_volume_percent =
+        g_settings[g_settings_count].settings.speaker_volume_percent;
+    return &g_settings[g_settings_count++];
+}
+
+static tv_bridge_worker_settings_t *settings_for_item(const logical_device_t *item)
+{
+    ui_device_settings_t *record = ui_record_for_item(item);
+    return record ? &record->settings : NULL;
 }
 
 static void apply_settings_to_session(const logical_device_t *item)
@@ -789,8 +807,9 @@ static void slider_cb(lv_event_t *event)
     int which = (int)(intptr_t)lv_event_get_user_data(event);
     if (g_selected_index < 0 || g_selected_index >= g_devices.count) return;
     logical_device_t *item = &g_devices.items[g_selected_index];
-    tv_bridge_worker_settings_t *settings = settings_for_item(item);
-    if (!settings) return;
+    ui_device_settings_t *record = ui_record_for_item(item);
+    if (!record) return;
+    tv_bridge_worker_settings_t *settings = &record->settings;
 
     lv_obj_t *slider = lv_event_get_target(event);
     int value = (int)lv_slider_get_value(slider);
@@ -799,12 +818,28 @@ static void slider_cb(lv_event_t *event)
         settings->latency_ms = (unsigned int)value;
         snprintf(text, sizeof(text), "%d ms", value);
         if (g_latency_value_label) lv_label_set_text(g_latency_value_label, text);
+        apply_settings_to_session(item);
     } else if (which == 2) {
-        settings->haptics_gain = (unsigned int)value;
-        snprintf(text, sizeof(text), "%d", value);
+        settings->haptics_gain_centi = (unsigned int)value;
+        snprintf(text, sizeof(text), "%u.%02u", settings->haptics_gain_centi / 100,
+                 settings->haptics_gain_centi % 100);
         if (g_haptics_value_label) lv_label_set_text(g_haptics_value_label, text);
+        apply_settings_to_session(item);
+    } else if (which == 3) {
+        record->headset_volume_percent = (unsigned int)value;
+        settings->headset_volume_percent = (unsigned int)value;
+        snprintf(text, sizeof(text), "%d", value);
+        if (g_headset_volume_value_label) lv_label_set_text(g_headset_volume_value_label, text);
+        apply_settings_to_session(item);
+        log_append("%s headset volume %d", item->name, value);
+    } else if (which == 4) {
+        record->speaker_volume_percent = (unsigned int)value;
+        settings->speaker_volume_percent = (unsigned int)value;
+        snprintf(text, sizeof(text), "%d", value);
+        if (g_speaker_volume_value_label) lv_label_set_text(g_speaker_volume_value_label, text);
+        apply_settings_to_session(item);
+        log_append("%s speaker volume %d", item->name, value);
     }
-    apply_settings_to_session(item);
 }
 
 static int detail_add_identity(lv_obj_t *parent, const logical_device_t *item, int y, int width)
@@ -862,26 +897,49 @@ static int detail_add_audio_modes(lv_obj_t *parent, const tv_bridge_worker_setti
 static int detail_add_slider(lv_obj_t *parent, const char *label_text, int value, int min, int max,
                              int y, int width, int which)
 {
-    detail_label(parent, label_text, 0, y, width - 90, &lv_font_montserrat_16, lv_color_hex(0xf5f8fa));
+    int label_w = 150;
+    int value_w = 64;
+    int gap = 12;
+    int slider_x = label_w + gap;
+    int slider_w = width - slider_x - value_w - gap;
+    if (slider_w < 120) {
+        label_w = 122;
+        slider_x = label_w + gap;
+        slider_w = width - slider_x - value_w - gap;
+    }
+    if (slider_w < 80) slider_w = 80;
+
+    detail_label(parent, label_text, 0, y + 2, label_w, &lv_font_montserrat_14, lv_color_hex(0xf5f8fa));
     char value_text[32];
-    snprintf(value_text, sizeof(value_text), which == 1 ? "%d ms" : "%d", value);
-    lv_obj_t *value_label = detail_label(parent, value_text, width - 84, y, 84,
-                                         &lv_font_montserrat_16, lv_color_hex(0x7dd3fc));
+    if (which == 1) {
+        snprintf(value_text, sizeof(value_text), "%d ms", value);
+    } else if (which == 2) {
+        snprintf(value_text, sizeof(value_text), "%d.%02d", value / 100, value % 100);
+    } else if (which == 3 || which == 4) {
+        snprintf(value_text, sizeof(value_text), "%d", value);
+    } else {
+        snprintf(value_text, sizeof(value_text), "%d%%", value);
+    }
+    lv_obj_t *value_label = detail_label(parent, value_text, slider_x + slider_w + gap, y + 2, value_w,
+                                         &lv_font_montserrat_14, lv_color_hex(0x7dd3fc));
+    lv_obj_set_style_text_align(value_label, LV_TEXT_ALIGN_RIGHT, 0);
     if (which == 1) g_latency_value_label = value_label;
     if (which == 2) g_haptics_value_label = value_label;
-    y += 34;
+    if (which == 3) g_headset_volume_value_label = value_label;
+    if (which == 4) g_speaker_volume_value_label = value_label;
 
     lv_obj_t *slider = lv_slider_create(parent);
-    lv_obj_set_pos(slider, 0, y);
-    lv_obj_set_size(slider, width, 22);
+    lv_obj_set_pos(slider, slider_x, y + 8);
+    lv_obj_set_size(slider, slider_w, 16);
     lv_slider_set_range(slider, min, max);
     lv_slider_set_value(slider, value, LV_ANIM_OFF);
+    lv_obj_clear_flag(slider, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(slider, lv_color_hex(0x1f2933), LV_PART_MAIN);
     lv_obj_set_style_bg_color(slider, lv_color_hex(0x38bdf8), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(slider, lv_color_hex(0xe0f2fe), LV_PART_KNOB);
     lv_obj_add_event_cb(slider, slider_cb, LV_EVENT_VALUE_CHANGED, (void *)(intptr_t)which);
     if (lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), slider);
-    return y + 48;
+    return y + 42;
 }
 
 static void build_generic_detail(lv_obj_t *parent, const logical_device_t *item, int width)
@@ -911,27 +969,33 @@ static void build_generic_detail(lv_obj_t *parent, const logical_device_t *item,
 static void build_ds4_detail(lv_obj_t *parent, const logical_device_t *item,
                              tv_bridge_worker_settings_t *settings, int width)
 {
+    ui_device_settings_t *record = ui_record_for_item(item);
     int y = 0;
     detail_label(parent, "Sony DS4 Controller", 0, y, width, &lv_font_montserrat_20, lv_color_hex(0xf5f8fa));
     y += 38;
     y = detail_add_identity(parent, item, y, width);
     y = detail_add_audio_modes(parent, settings, y, width);
-    detail_label(parent, "Outgoing BT audio reports are patched immediately while plugged.",
-                 0, y, width, &lv_font_montserrat_14, lv_color_hex(0x9fb2bd));
+    y = detail_add_slider(parent, "Headset volume", record ? (int)record->headset_volume_percent : 100,
+                          0, 100, y, width, 3);
+    y = detail_add_slider(parent, "Speaker volume", record ? (int)record->speaker_volume_percent : 100,
+                          0, 100, y, width, 4);
 }
 
 static void build_ds5_detail(lv_obj_t *parent, const logical_device_t *item,
                              tv_bridge_worker_settings_t *settings, int width)
 {
+    ui_device_settings_t *record = ui_record_for_item(item);
     int y = 0;
     detail_label(parent, "Sony DS5 Controller", 0, y, width, &lv_font_montserrat_20, lv_color_hex(0xf5f8fa));
     y += 38;
     y = detail_add_identity(parent, item, y, width);
     y = detail_add_audio_modes(parent, settings, y, width);
+    y = detail_add_slider(parent, "Headset volume", record ? (int)record->headset_volume_percent : 0x4d,
+                          0, 100, y, width, 3);
+    y = detail_add_slider(parent, "Speaker volume", record ? (int)record->speaker_volume_percent : 0x41,
+                          0, 100, y, width, 4);
     y = detail_add_slider(parent, "Latency", (int)settings->latency_ms, 20, 255, y, width, 1);
-    y = detail_add_slider(parent, "Haptics gain", (int)settings->haptics_gain, 0, 5, y, width, 2);
-    detail_label(parent, "Outgoing BT timing and haptics blocks are patched immediately while plugged.",
-                 0, y, width, &lv_font_montserrat_14, lv_color_hex(0x9fb2bd));
+    y = detail_add_slider(parent, "Haptics gain", (int)settings->haptics_gain_centi, 0, 500, y, width, 2);
 }
 
 static void update_details(void)
@@ -940,6 +1004,8 @@ static void update_details(void)
     lv_obj_clean(g_detail_panel);
     g_latency_value_label = NULL;
     g_haptics_value_label = NULL;
+    g_headset_volume_value_label = NULL;
+    g_speaker_volume_value_label = NULL;
 
     if (g_selected_index < 0 || g_selected_index >= g_devices.count) {
         detail_label(g_detail_panel, "No device selected", 0, 0, lv_obj_get_width(g_detail_panel),
@@ -954,6 +1020,7 @@ static void update_details(void)
     tv_bridge_worker_settings_t *settings = settings_for_item(item);
     int width = lv_obj_get_width(g_detail_panel);
     if (width < 320) width = 520;
+    width -= 8;
 
     const char *kind = bridge_kind_for_item(item);
     if (strcmp(kind, "ds5") == 0 && settings) {
@@ -1265,6 +1332,20 @@ static void stop_session(const char *key)
     memmove(&g_sessions[index], &g_sessions[index + 1],
             (size_t)(g_session_count - index - 1) * sizeof(g_sessions[0]));
     g_session_count--;
+}
+
+static void release_local_sessions_on_exit(void)
+{
+    for (int i = 0; i < g_session_count; ++i) {
+        if (g_sessions[i].pid > 0) {
+            kill(g_sessions[i].pid, SIGTERM);
+        }
+        if (g_sessions[i].worker) {
+            tv_bridge_worker_stop(g_sessions[i].worker);
+            g_sessions[i].worker = NULL;
+        }
+    }
+    g_session_count = 0;
 }
 
 static const char *bridge_kind_for_item(const logical_device_t *item)
@@ -1836,6 +1917,8 @@ static void build_ui(int width, int height)
     lv_obj_t *right = lv_obj_create(scr);
     lv_obj_set_pos(right, right_x, top);
     lv_obj_set_size(right, right_w, content_h);
+    lv_obj_clear_flag(right, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(right, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_radius(right, 8, 0);
     lv_obj_set_style_bg_color(right, lv_color_hex(0x10171d), 0);
     lv_obj_set_style_border_width(right, 1, 0);
@@ -1854,7 +1937,9 @@ static void build_ui(int width, int height)
     lv_obj_set_style_bg_opa(g_detail_panel, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(g_detail_panel, 0, 0);
     lv_obj_set_style_pad_all(g_detail_panel, 0, 0);
-    lv_obj_set_scrollbar_mode(g_detail_panel, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_clear_flag(g_detail_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(g_detail_panel, LV_DIR_NONE);
+    lv_obj_set_scrollbar_mode(g_detail_panel, LV_SCROLLBAR_MODE_OFF);
 
     g_log_area = lv_textarea_create(right);
     lv_obj_set_pos(g_log_area, 0, content_h - 230);
@@ -1973,15 +2058,7 @@ int main(int argc, char **argv)
     if (g_stop_sniff_thread_started) {
         pthread_join(g_stop_sniff_thread, NULL);
     }
-    for (int i = 0; i < g_session_count; ++i) {
-        if (g_sessions[i].pid > 0) {
-            kill(g_sessions[i].pid, SIGTERM);
-        }
-        if (g_sessions[i].worker) {
-            tv_bridge_worker_stop(g_sessions[i].worker);
-            g_sessions[i].worker = NULL;
-        }
-    }
+    release_local_sessions_on_exit();
     if (g_usbip_exporter_pid > 0) {
         kill(g_usbip_exporter_pid, SIGTERM);
     }

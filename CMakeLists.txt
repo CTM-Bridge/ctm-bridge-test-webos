@@ -10,22 +10,37 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(SDL2_TTF REQUIRED SDL2_ttf)
 
-set(MOONLIGHT_TV_DIR "${CMAKE_SOURCE_DIR}/../moonlight-tv" CACHE PATH "Path to the local moonlight-tv checkout")
-set(LVGL_ROOT "${MOONLIGHT_TV_DIR}/third_party/lvgl")
+set(LVGL_ROOT "${CMAKE_SOURCE_DIR}/third_party/lvgl")
 if(NOT EXISTS "${LVGL_ROOT}/src/lvgl.h")
-  message(FATAL_ERROR "Moonlight LVGL source not found at ${LVGL_ROOT}. Set MOONLIGHT_TV_DIR.")
+  message(FATAL_ERROR "LVGL source not found at ${LVGL_ROOT}. Put LVGL under third_party/lvgl.")
 endif()
 
-file(GLOB_RECURSE CMU_LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_ROOT}/src/*.c")
-add_library(cmu_lvgl STATIC ${CMU_LVGL_SOURCES})
-target_include_directories(cmu_lvgl PUBLIC
-  "${LVGL_ROOT}"
-  "${LVGL_ROOT}/src"
-  "${CMAKE_SOURCE_DIR}/src/lvgl"
-  ${SDL2_INCLUDE_DIRS}
-)
-target_compile_definitions(cmu_lvgl PUBLIC LV_CONF_INCLUDE_SIMPLE)
-target_compile_options(cmu_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
+set(CMU_PREBUILT_LVGL "" CACHE FILEPATH "Optional prebuilt libcmu_lvgl.a to link instead of compiling LVGL")
+if(CMU_PREBUILT_LVGL)
+  if(NOT EXISTS "${CMU_PREBUILT_LVGL}")
+    message(FATAL_ERROR "CMU_PREBUILT_LVGL does not exist: ${CMU_PREBUILT_LVGL}")
+  endif()
+  add_library(cmu_lvgl STATIC IMPORTED GLOBAL)
+  set_target_properties(cmu_lvgl PROPERTIES IMPORTED_LOCATION "${CMU_PREBUILT_LVGL}")
+  target_include_directories(cmu_lvgl INTERFACE
+    "${LVGL_ROOT}"
+    "${LVGL_ROOT}/src"
+    "${CMAKE_SOURCE_DIR}/src/lvgl"
+    ${SDL2_INCLUDE_DIRS}
+  )
+  target_compile_definitions(cmu_lvgl INTERFACE LV_CONF_INCLUDE_SIMPLE)
+else()
+  file(GLOB_RECURSE CMU_LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_ROOT}/src/*.c")
+  add_library(cmu_lvgl STATIC ${CMU_LVGL_SOURCES})
+  target_include_directories(cmu_lvgl PUBLIC
+    "${LVGL_ROOT}"
+    "${LVGL_ROOT}/src"
+    "${CMAKE_SOURCE_DIR}/src/lvgl"
+    ${SDL2_INCLUDE_DIRS}
+  )
+  target_compile_definitions(cmu_lvgl PUBLIC LV_CONF_INCLUDE_SIMPLE)
+  target_compile_options(cmu_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
+endif()
 
 add_executable(cmu_bridge_test
   src/main.c

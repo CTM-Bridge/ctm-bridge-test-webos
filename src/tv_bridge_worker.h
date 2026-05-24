@@ -20,7 +20,9 @@ typedef struct {
     tv_bridge_kind_t kind;
     tv_bridge_audio_mode_t audio_mode;
     unsigned int latency_ms;
-    unsigned int haptics_gain;
+    unsigned int haptics_gain_centi;
+    unsigned int headset_volume_percent;
+    unsigned int speaker_volume_percent;
 } tv_bridge_worker_settings_t;
 
 typedef struct {
