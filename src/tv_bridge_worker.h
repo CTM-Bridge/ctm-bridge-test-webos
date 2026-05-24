@@ -23,6 +23,10 @@ typedef struct {
     unsigned int haptics_gain_centi;
     unsigned int headset_volume_percent;
     unsigned int speaker_volume_percent;
+    unsigned int ds5_patch_high_nibble;
+    unsigned int ds5_patch_low_nibble;
+    unsigned int ds5_patch2_high_nibble;
+    unsigned int ds5_patch2_low_nibble;
 } tv_bridge_worker_settings_t;
 
 typedef struct {

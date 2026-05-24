@@ -136,6 +136,10 @@ static lv_obj_t *g_latency_value_label;
 static lv_obj_t *g_haptics_value_label;
 static lv_obj_t *g_headset_volume_value_label;
 static lv_obj_t *g_speaker_volume_value_label;
+static lv_obj_t *g_ds5_patch_high_value_label;
+static lv_obj_t *g_ds5_patch_low_value_label;
+static lv_obj_t *g_ds5_patch2_high_value_label;
+static lv_obj_t *g_ds5_patch2_low_value_label;
 static lv_obj_t *g_row_buttons[MAX_DEVICES];
 static lv_obj_t *g_plug_labels[MAX_DEVICES];
 static lv_obj_t *g_expand_labels[MAX_DEVICES];
@@ -726,6 +730,10 @@ static tv_bridge_worker_settings_t default_settings_for_item(const logical_devic
     settings.haptics_gain_centi = 100;
     settings.headset_volume_percent = 100;
     settings.speaker_volume_percent = 100;
+    settings.ds5_patch_high_nibble = 0xf;
+    settings.ds5_patch_low_nibble = 0xd;
+    settings.ds5_patch2_high_nibble = 0xf;
+    settings.ds5_patch2_low_nibble = 0x7;
 
     const char *kind = bridge_kind_for_item(item);
     if (strcmp(kind, "ds5") == 0) {
@@ -839,6 +847,30 @@ static void slider_cb(lv_event_t *event)
         if (g_speaker_volume_value_label) lv_label_set_text(g_speaker_volume_value_label, text);
         apply_settings_to_session(item);
         log_append("%s speaker volume %d", item->name, value);
+    } else if (which == 5) {
+        settings->ds5_patch_high_nibble = (unsigned int)(value & 0x0f);
+        snprintf(text, sizeof(text), "%X", value & 0x0f);
+        if (g_ds5_patch_high_value_label) lv_label_set_text(g_ds5_patch_high_value_label, text);
+        apply_settings_to_session(item);
+        log_append("%s 0x90 patch high nibble %X", item->name, value & 0x0f);
+    } else if (which == 6) {
+        settings->ds5_patch_low_nibble = (unsigned int)(value & 0x0f);
+        snprintf(text, sizeof(text), "%X", value & 0x0f);
+        if (g_ds5_patch_low_value_label) lv_label_set_text(g_ds5_patch_low_value_label, text);
+        apply_settings_to_session(item);
+        log_append("%s 0x90 patch low nibble %X", item->name, value & 0x0f);
+    } else if (which == 7) {
+        settings->ds5_patch2_high_nibble = (unsigned int)(value & 0x0f);
+        snprintf(text, sizeof(text), "%X", value & 0x0f);
+        if (g_ds5_patch2_high_value_label) lv_label_set_text(g_ds5_patch2_high_value_label, text);
+        apply_settings_to_session(item);
+        log_append("%s 0x90 second byte high nibble %X", item->name, value & 0x0f);
+    } else if (which == 8) {
+        settings->ds5_patch2_low_nibble = (unsigned int)(value & 0x0f);
+        snprintf(text, sizeof(text), "%X", value & 0x0f);
+        if (g_ds5_patch2_low_value_label) lv_label_set_text(g_ds5_patch2_low_value_label, text);
+        apply_settings_to_session(item);
+        log_append("%s 0x90 second byte low nibble %X", item->name, value & 0x0f);
     }
 }
 
@@ -917,6 +949,8 @@ static int detail_add_slider(lv_obj_t *parent, const char *label_text, int value
         snprintf(value_text, sizeof(value_text), "%d.%02d", value / 100, value % 100);
     } else if (which == 3 || which == 4) {
         snprintf(value_text, sizeof(value_text), "%d", value);
+    } else if (which >= 5 && which <= 8) {
+        snprintf(value_text, sizeof(value_text), "%X", value & 0x0f);
     } else {
         snprintf(value_text, sizeof(value_text), "%d%%", value);
     }
@@ -927,6 +961,10 @@ static int detail_add_slider(lv_obj_t *parent, const char *label_text, int value
     if (which == 2) g_haptics_value_label = value_label;
     if (which == 3) g_headset_volume_value_label = value_label;
     if (which == 4) g_speaker_volume_value_label = value_label;
+    if (which == 5) g_ds5_patch_high_value_label = value_label;
+    if (which == 6) g_ds5_patch_low_value_label = value_label;
+    if (which == 7) g_ds5_patch2_high_value_label = value_label;
+    if (which == 8) g_ds5_patch2_low_value_label = value_label;
 
     lv_obj_t *slider = lv_slider_create(parent);
     lv_obj_set_pos(slider, slider_x, y + 8);
@@ -1006,6 +1044,10 @@ static void update_details(void)
     g_haptics_value_label = NULL;
     g_headset_volume_value_label = NULL;
     g_speaker_volume_value_label = NULL;
+    g_ds5_patch_high_value_label = NULL;
+    g_ds5_patch_low_value_label = NULL;
+    g_ds5_patch2_high_value_label = NULL;
+    g_ds5_patch2_low_value_label = NULL;
 
     if (g_selected_index < 0 || g_selected_index >= g_devices.count) {
         detail_label(g_detail_panel, "No device selected", 0, 0, lv_obj_get_width(g_detail_panel),

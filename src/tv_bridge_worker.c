@@ -523,6 +523,10 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
     uint8_t latency = (uint8_t)settings->latency_ms;
     uint8_t headset_volume = ds5_volume_raw_byte(settings->headset_volume_percent);
     uint8_t speaker_volume = ds5_volume_raw_byte(settings->speaker_volume_percent);
+    uint8_t patch_byte = (uint8_t)(((settings->ds5_patch_high_nibble & 0x0fu) << 4) |
+                                   (settings->ds5_patch_low_nibble & 0x0fu));
+    uint8_t patch2_byte = (uint8_t)(((settings->ds5_patch2_high_nibble & 0x0fu) << 4) |
+                                    (settings->ds5_patch2_low_nibble & 0x0fu));
     if (latency < 20) latency = 20;
 
     while (pos + 2 <= limit) {
@@ -535,10 +539,7 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
         if (block_id == 0x90 && payload_len >= 6) {
             saw_state = 1;
             state_end = pos + block_len;
-            static const uint8_t dsx_prefix[] = { 0xfd, 0xf7, 0x00, 0x00 };
-            static const uint8_t dsx_tail[] = {
-                0xff, 0x09, 0x00, 0x0f, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-            };
+            uint8_t dsx_prefix[] = { patch_byte, patch2_byte };
             for (size_t i = 0; i < sizeof(dsx_prefix); ++i) {
                 if (data[pos + 2 + i] != dsx_prefix[i]) {
                     data[pos + 2 + i] = dsx_prefix[i];
@@ -552,14 +553,6 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
             if (data[pos + 7] != speaker_volume) {
                 data[pos + 7] = speaker_volume;
                 patched = 1;
-            }
-            if (payload_len >= 17) {
-                for (size_t i = 0; i < sizeof(dsx_tail); ++i) {
-                    if (data[pos + 8 + i] != dsx_tail[i]) {
-                        data[pos + 8 + i] = dsx_tail[i];
-                        patched = 1;
-                    }
-                }
             }
         } else if ((block_id == 0x93 || block_id == 0x94 || block_id == 0x95 || block_id == 0x96) && audio_block != 0) {
             if (data[pos] != audio_block) {
