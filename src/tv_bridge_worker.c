@@ -553,6 +553,14 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
 
         if (block_id == 0x90 && payload_len >= 8) {
             /* Only patch confirmed audio fields; preserve effect/rumble state bytes. */
+            if ((data[pos + 2] & 0xb0u) != 0xb0u) {
+                data[pos + 2] = (uint8_t)(data[pos + 2] | 0xb0u);
+                patched = 1;
+            }
+            if ((data[pos + 3] & 0x80u) != 0x80u) {
+                data[pos + 3] = (uint8_t)(data[pos + 3] | 0x80u);
+                patched = 1;
+            }
             if (data[pos + 6] != target_headset_volume) {
                 data[pos + 6] = target_headset_volume;
                 patched = 1;
