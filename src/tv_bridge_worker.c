@@ -606,27 +606,96 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
     return 0;
 }
 
-static uint8_t ds4_mode_byte_for_mode(tv_bridge_audio_mode_t mode)
+static uint8_t ds4_audio_target_for_mode(tv_bridge_audio_mode_t mode)
 {
     switch (mode) {
-        case TV_BRIDGE_AUDIO_SPEAKER: return 0xa8;
-        case TV_BRIDGE_AUDIO_HEADSET: return 0x28;
-        case TV_BRIDGE_AUDIO_BOTH: return 0xb8;
+        case TV_BRIDGE_AUDIO_SPEAKER: return 0x02;
+        case TV_BRIDGE_AUDIO_HEADSET: return 0x24;
+        case TV_BRIDGE_AUDIO_BOTH: return 0x26;
         case TV_BRIDGE_AUDIO_OFF:
         default: return 0x00;
     }
 }
 
+/* DS4 volume bytes are clamped 0..0x4F per the controller wiki
+ * (https://controllers.fandom.com/wiki/Sony_DualShock_4). User testing
+ * with a 0x7F cap confirmed the firmware ceiling at ~80% slider, which
+ * maps to byte value 80 (= 0x50, just above 0x4F). Capping at 0x4F so
+ * the slider's top corresponds to the actual max audible volume. */
+static uint8_t ds4_volume_raw_byte(unsigned int value)
+{
+    return (uint8_t)(value > 0x4fu ? 0x4fu : value);
+}
+
 static int apply_ds4_settings(uint8_t *data, size_t len,
                               const tv_bridge_worker_settings_t *settings)
 {
-    if (!data || !settings || len < 12 || data[0] != 0x15) return 0;
+    if (!data || !settings || len < 84 || data[0] != 0x15) return 0;
 
-    uint8_t mode = ds4_mode_byte_for_mode(settings->audio_mode);
-    if (len > 6 && data[2] != mode) {
-        data[2] = mode;
-        sign_bt_output_report(data, len);
+    int patched = 0;
+    uint8_t target = ds4_audio_target_for_mode(settings->audio_mode);
+    uint8_t headset_volume = ds4_volume_raw_byte(settings->headset_volume_percent);
+    uint8_t speaker_volume = ds4_volume_raw_byte(settings->speaker_volume_percent);
+
+    /* OFF mode = no patching at all. Frame passes through unmodified.
+     * cmu-usbip emits BT[80]=0x00 by default; what the controller does
+     * with that is a separate "figure out true off" task. */
+    if (settings->audio_mode == TV_BRIDGE_AUDIO_OFF) {
+        return 0;
     }
+
+    /* BT[3] = BTSetStateData enable-update bitfield. Per the wiki:
+     *   bit 4 (0x10) EnableVolumeLeftUpdate  (headphone L)
+     *   bit 5 (0x20) EnableVolumeRightUpdate (headphone R)
+     *   bit 7 (0x80) EnableVolumeSpeakerUpdate
+     * DriftGuard ORs 0x30 | 0x80 = 0xB0 whenever it writes volumes; the
+     * controller otherwise ignores the volume bytes. We assert the same
+     * mask in any audible mode and clear it when route=off, preserving
+     * the rumble/LED enable bits in the low nibble that the game owns. */
+    const uint8_t kAudioEnableMask = 0xB0;
+    int audible = (settings->audio_mode == TV_BRIDGE_AUDIO_SPEAKER ||
+                   settings->audio_mode == TV_BRIDGE_AUDIO_HEADSET ||
+                   settings->audio_mode == TV_BRIDGE_AUDIO_BOTH);
+    uint8_t enable_byte = data[3];
+    if (audible) enable_byte = (uint8_t)(enable_byte | kAudioEnableMask);
+    else         enable_byte = (uint8_t)(enable_byte & (uint8_t)~kAudioEnableMask);
+    if (data[3] != enable_byte) {
+        data[3] = enable_byte;
+        patched = 1;
+    }
+
+    if (data[2] != 0xa8) {
+        data[2] = 0xa8;
+        patched = 1;
+    }
+    if (data[80] != target) {
+        data[80] = target;
+        patched = 1;
+    }
+    if (data[21] != headset_volume) {
+        data[21] = headset_volume;
+        patched = 1;
+    }
+    if (data[22] != headset_volume) {
+        data[22] = headset_volume;
+        patched = 1;
+    }
+    if (data[24] != speaker_volume) {
+        data[24] = speaker_volume;
+        patched = 1;
+    }
+    /* BT[25] = UNK_AUDIO1:7 | UNK_AUDIO2:1 per wiki. Wiki notes
+     * "appears to be set to 5 for audio" / "set to 1 for audio" =>
+     * combined byte 0x85 = (1<<7) | 5. Untouched-zero packets keep
+     * decoding cleanly in HEADSET mode but glitch when rumble fires;
+     * setting 0x85 in audible modes is the hypothesis fix for the
+     * audio-during-rumble breakage. Clear on off. */
+    uint8_t unk_audio = (uint8_t)(audible ? 0x85 : 0x00);
+    if (data[25] != unk_audio) {
+        data[25] = unk_audio;
+        patched = 1;
+    }
+    if (patched) sign_bt_output_report(data, len);
     return 0;
 }
 
