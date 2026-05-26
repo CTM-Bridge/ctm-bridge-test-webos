@@ -1,15 +1,15 @@
-/* cmu_hidraw_bridge -- single-/dev/hidrawN ↔ TCP relay using cmub protocol.
+/* ctm_hidraw_bridge -- single-/dev/hidrawN ↔ TCP relay using cmub protocol.
  *
  * Built for use on the TV side of the CMU stack to expose a USB-HID device
  * (specifically the Valve Steam Controller "puck", VID 0x28de PID 0x1304)
  * to a Windows host that runs cmu-usbip and re-presents it as a virtual
  * USB device. Same protocol shape as the existing BT bridge in main.c
- * (cmu_bridge_protocol.h) so the Windows side does not need a new code
+ * (ctm_bridge_protocol.h) so the Windows side does not need a new code
  * path -- only a new physical backend that points at this TCP listener
  * instead of a Bluetooth HID handle.
  *
  * Usage:
- *   cmu_hidraw_bridge --device /dev/hidraw3 --port 48056 [--bind 0.0.0.0]
+ *   ctm_hidraw_bridge --device /dev/hidraw3 --port 48056 [--bind 0.0.0.0]
  *
  * No SDL, no UI, no Luna. Plain POSIX. Single-client at a time. On client
  * disconnect we close the hidraw fd and loop back to accept() so a fresh
@@ -18,7 +18,7 @@
 
 #define _GNU_SOURCE
 
-#include "cmu_bridge_protocol.h"
+#include "ctm_bridge_protocol.h"
 
 #include <arpa/inet.h>
 #include <netinet/tcp.h>

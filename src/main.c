@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "cmu_bridge_protocol.h"
+#include "ctm_bridge_protocol.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -232,15 +232,15 @@ static void load_config_file(app_config_t *cfg) {
 }
 
 static void parse_args(app_config_t *cfg, int argc, char **argv) {
-    snprintf(cfg->host, sizeof(cfg->host), "%s", getenv("CMU_BRIDGE_HOST") ? getenv("CMU_BRIDGE_HOST") : DEFAULT_HOST);
-    cfg->port = getenv("CMU_BRIDGE_PORT") ? atoi(getenv("CMU_BRIDGE_PORT")) : DEFAULT_PORT;
+    snprintf(cfg->host, sizeof(cfg->host), "%s", getenv("CTM_BRIDGE_HOST") ? getenv("CTM_BRIDGE_HOST") : DEFAULT_HOST);
+    cfg->port = getenv("CTM_BRIDGE_PORT") ? atoi(getenv("CTM_BRIDGE_PORT")) : DEFAULT_PORT;
     cfg->vid = DEFAULT_VID;
     cfg->pid = DEFAULT_PID;
     cfg->any_hid = DEFAULT_ANY_HID;
     snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", DEFAULT_BT_ADDRESS);
-    if (getenv("CMU_BRIDGE_HID")) snprintf(cfg->path, sizeof(cfg->path), "%s", getenv("CMU_BRIDGE_HID"));
-    if (getenv("CMU_BRIDGE_BT_ADDRESS")) snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", getenv("CMU_BRIDGE_BT_ADDRESS"));
-    if (getenv("CMU_BRIDGE_ANY_HID")) cfg->any_hid = atoi(getenv("CMU_BRIDGE_ANY_HID")) != 0;
+    if (getenv("CTM_BRIDGE_HID")) snprintf(cfg->path, sizeof(cfg->path), "%s", getenv("CTM_BRIDGE_HID"));
+    if (getenv("CTM_BRIDGE_BT_ADDRESS")) snprintf(cfg->bt_address, sizeof(cfg->bt_address), "%s", getenv("CTM_BRIDGE_BT_ADDRESS"));
+    if (getenv("CTM_BRIDGE_ANY_HID")) cfg->any_hid = atoi(getenv("CTM_BRIDGE_ANY_HID")) != 0;
     load_config_file(cfg);
 
     for (int i = 1; i < argc; i++) {

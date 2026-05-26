@@ -58,9 +58,9 @@ struct hidraw_devinfo {
 #define MAX_SESSIONS 32
 #define TEXT_LEN 256
 #define LOG_LEN 8192
-#define CMU_AGENT_PORT 48054
-#define CMU_BRIDGE_BASE_PORT 48055
-#define CMU_USBIP_PORT 3240
+#define CTM_AGENT_PORT 48054
+#define CTM_BRIDGE_BASE_PORT 48055
+#define CTM_USBIP_PORT 3240
 
 typedef struct {
     char hidraw[32];
@@ -157,7 +157,7 @@ static ui_device_settings_t g_settings[MAX_DEVICES];
 static int g_settings_count;
 static pid_t g_usbip_exporter_pid = -1;
 static char g_agent_host[64];
-static int g_agent_port = CMU_AGENT_PORT;
+static int g_agent_port = CTM_AGENT_PORT;
 static bool g_agent_online;
 static int g_device_list_width;
 static bool g_debug_visible = true;
@@ -1185,9 +1185,9 @@ static bool discover_agent_once(void)
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(CMU_AGENT_PORT);
+    addr.sin_port = htons(CTM_AGENT_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    const char probe[] = "CMU_DISCOVER_V1";
+    const char probe[] = "CTM_DISCOVER_V1";
     sendto(fd, probe, sizeof(probe) - 1, 0, (struct sockaddr *)&addr, sizeof(addr));
 
     char buf[256];
@@ -1199,13 +1199,13 @@ static bool discover_agent_once(void)
         return false;
     }
     buf[n] = '\0';
-    if (!starts_with(buf, "CMU_AGENT_V1")) {
+    if (!starts_with(buf, "CTM_AGENT_V1")) {
         return false;
     }
     const char *port = strstr(buf, "port=");
-    g_agent_port = port ? atoi(port + 5) : CMU_AGENT_PORT;
+    g_agent_port = port ? atoi(port + 5) : CTM_AGENT_PORT;
     if (g_agent_port <= 0 || g_agent_port > 65535) {
-        g_agent_port = CMU_AGENT_PORT;
+        g_agent_port = CTM_AGENT_PORT;
     }
     const char *ip = inet_ntoa(from.sin_addr);
     snprintf(g_agent_host, sizeof(g_agent_host), "%s", ip ? ip : "");
@@ -1265,7 +1265,7 @@ static int session_index_for_key(const char *key)
 
 static int next_bridge_port(void)
 {
-    int port = CMU_BRIDGE_BASE_PORT;
+    int port = CTM_BRIDGE_BASE_PORT;
     for (;;) {
         bool used = false;
         for (int i = 0; i < g_session_count; ++i) {
@@ -1308,14 +1308,14 @@ static bool start_usbip_exporter(void)
         return true;
     }
     char port[16];
-    snprintf(port, sizeof(port), "%d", CMU_USBIP_PORT);
-    char *const argv[] = {"bin/cmu_usbipd_webos", "--port", port, NULL};
+    snprintf(port, sizeof(port), "%d", CTM_USBIP_PORT);
+    char *const argv[] = {"bin/ctm_usbipd_webos", "--port", port, NULL};
     g_usbip_exporter_pid = spawn_process(argv);
     if (g_usbip_exporter_pid <= 0) {
         log_append("USB/IP exporter start failed");
         return false;
     }
-    log_append("USB/IP exporter pid=%d port=%d", (int)g_usbip_exporter_pid, CMU_USBIP_PORT);
+    log_append("USB/IP exporter pid=%d port=%d", (int)g_usbip_exporter_pid, CTM_USBIP_PORT);
     return true;
 }
 
@@ -1475,7 +1475,7 @@ static bool plug_in_item(logical_device_t *item)
         }
     } else {
         char *const argv[] = {
-            "bin/cmu_hidraw_bridge",
+            "bin/ctm_hidraw_bridge",
             "--device", (char *)dev->node,
             "--connect", connect_text,
             NULL

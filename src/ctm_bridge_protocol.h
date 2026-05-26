@@ -1,5 +1,5 @@
-#ifndef CMU_BRIDGE_PROTOCOL_H
-#define CMU_BRIDGE_PROTOCOL_H
+#ifndef CTM_BRIDGE_PROTOCOL_H
+#define CTM_BRIDGE_PROTOCOL_H
 
 #include <stdint.h>
 

@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
 #include "tv_bridge_worker.h"
-#include "cmu_bridge_protocol.h"
+#include "ctm_bridge_protocol.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
