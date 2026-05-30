@@ -512,8 +512,21 @@ static int sysfs_event_matches_sony_controller(const char *event_name) {
            strstr(text, "0E5F") || strstr(text, "0e5f");
 }
 
-static void grab_ds5_evdev(void) {
+/* Grab every /dev/input/event* that belongs to the bridged controller (matched
+ * by its vendor:product in the input MODALIAS) so the pad does not also drive
+ * the webOS UI. Generic: keyed on the device we actually opened, not a Sony
+ * allow-list, so it works for Xbox and anything else. */
+static void grab_device_evdev(unsigned int vid, unsigned int pid) {
     if (g_evdev_grab_count > 0) return;
+    if (vid == 0 || pid == 0) {
+        log_line("evdev grab skipped: unknown vid/pid");
+        status_set_evdev_grabs(0);
+        return;
+    }
+    char want_u[20];
+    char want_l[20];
+    snprintf(want_u, sizeof(want_u), "v%04Xp%04X", vid, pid);
+    snprintf(want_l, sizeof(want_l), "v%04xp%04x", vid, pid);
 
     DIR *dir = opendir("/dev/input");
     if (!dir) {
@@ -526,17 +539,17 @@ static void grab_ds5_evdev(void) {
     while ((ent = readdir(dir)) != NULL) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
 
+        char uevent_path[160];
+        char uevent[1024] = {0};
+        snprintf(uevent_path, sizeof(uevent_path), "/sys/class/input/%s/device/uevent", ent->d_name);
+        if (read_text_file(uevent_path, uevent, sizeof(uevent)) != 0) continue;
+        if (!strstr(uevent, want_u) && !strstr(uevent, want_l)) continue;
+
         char name_path[160];
         char name[256] = {0};
         snprintf(name_path, sizeof(name_path), "/sys/class/input/%s/device/name", ent->d_name);
         (void)read_text_file(name_path, name, sizeof(name));
         trim_line(name);
-
-        if (!strstr(name, "DualSense") &&
-            !strstr(name, "Wireless Controller") &&
-            !sysfs_event_matches_sony_controller(ent->d_name)) {
-            continue;
-        }
 
         char dev_path[64];
         snprintf(dev_path, sizeof(dev_path), "/dev/input/%s", ent->d_name);
@@ -1411,7 +1424,7 @@ int main(int argc, char **argv) {
         if (ui_thread_started) pthread_join(ui_thread, NULL);
         return 2;
     }
-    grab_ds5_evdev();
+    grab_device_evdev(hid.vid, hid.pid);
     status_set_hid(&hid);
     log_line("hid opened path=%s vid=0x%04x pid=0x%04x product=%s serial=%s",
              hid.path, hid.vid, hid.pid, hid.product, hid.serial);
@@ -1475,8 +1488,9 @@ int main(int argc, char **argv) {
     log_line("host config pace_us=%u paced_count=%u", host_cfg.bt_pace_us, host_cfg.paced_report_count);
     status_set_state("running", "Bridge active");
 
-    if (valid_bt_address(cfg.bt_address)) {
-        snprintf(stop_sniff_ctx.address, sizeof(stop_sniff_ctx.address), "%s", cfg.bt_address);
+    const char *sniff_addr = valid_bt_address(cfg.bt_address) ? cfg.bt_address : hid.serial;
+    if (valid_bt_address(sniff_addr)) {
+        snprintf(stop_sniff_ctx.address, sizeof(stop_sniff_ctx.address), "%s", sniff_addr);
         if (pthread_create(&stop_sniff_thread, NULL, stop_sniff_thread_main, &stop_sniff_ctx) == 0) {
             stop_sniff_thread_started = 1;
             log_line("periodic stopSniff temp address=%s interval_ms=5000", stop_sniff_ctx.address);

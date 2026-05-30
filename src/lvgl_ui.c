@@ -280,6 +280,26 @@ static bool starts_with(const char *text, const char *prefix)
     return strncmp(text, prefix, strlen(prefix)) == 0;
 }
 
+static char ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool contains_ci(const char *text, const char *needle)
+{
+    if (!text || !needle || !needle[0]) return false;
+    size_t needle_len = strlen(needle);
+    for (const char *p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < needle_len && p[i] &&
+               ascii_lower(p[i]) == ascii_lower(needle[i])) {
+            ++i;
+        }
+        if (i == needle_len) return true;
+    }
+    return false;
+}
+
 static bool valid_bt_address(const char *s)
 {
     if (!s || strlen(s) != 17) {
@@ -326,6 +346,34 @@ static device_info_t *find_or_add_device(scan_result_t *result, const char *hidr
     memset(dev, 0, sizeof(*dev));
     snprintf(dev->hidraw, sizeof(dev->hidraw), "%s", hidraw);
     snprintf(dev->node, sizeof(dev->node), "/dev/%s", hidraw);
+    return dev;
+}
+
+static device_info_t *find_or_add_input_device(scan_result_t *result,
+                                               const char *input_name,
+                                               const char *usb_busid)
+{
+    for (int i = 0; i < result->count; ++i) {
+        device_info_t *dev = &result->devices[i];
+        if (dev->hidraw[0]) {
+            continue;
+        }
+        if (usb_busid && usb_busid[0] && strcmp(dev->usb_busid, usb_busid) == 0) {
+            return dev;
+        }
+        if (input_name && input_name[0] && strstr(dev->inputs, input_name)) {
+            return dev;
+        }
+    }
+    if (result->count >= MAX_DEVICES) {
+        return NULL;
+    }
+
+    device_info_t *dev = &result->devices[result->count++];
+    memset(dev, 0, sizeof(*dev));
+    if (usb_busid && usb_busid[0]) {
+        snprintf(dev->usb_busid, sizeof(dev->usb_busid), "%s", usb_busid);
+    }
     return dev;
 }
 
@@ -439,6 +487,54 @@ static bool is_ds4_device(const device_info_t *dev)
            (strcmp(dev->pid, "09cc") == 0 || strcmp(dev->pid, "05c4") == 0);
 }
 
+static bool is_xbox_pid(const char *pid)
+{
+    return pid &&
+           (strcmp(pid, "02d1") == 0 || strcmp(pid, "02dd") == 0 ||
+            strcmp(pid, "02e0") == 0 || strcmp(pid, "02e3") == 0 ||
+            strcmp(pid, "02ea") == 0 ||
+            strcmp(pid, "02fd") == 0 || strcmp(pid, "0b00") == 0 ||
+            strcmp(pid, "0b05") == 0 || strcmp(pid, "0b0a") == 0 ||
+            strcmp(pid, "0b12") == 0 || strcmp(pid, "0b13") == 0 ||
+            strcmp(pid, "0b20") == 0);
+}
+
+static bool is_xbox_device(const device_info_t *dev)
+{
+    return dev && strcmp(dev->vid, "045e") == 0 &&
+           (is_xbox_pid(dev->pid) || contains_ci(dev->name, "xbox"));
+}
+
+static bool is_xpad_compatible_pid(const char *vid, const char *pid)
+{
+    if (!vid || !pid) return false;
+    if (strcmp(vid, "045e") == 0 &&
+        (strcmp(pid, "028e") == 0 || strcmp(pid, "028f") == 0 ||
+         strcmp(pid, "0291") == 0 || strcmp(pid, "0719") == 0 ||
+         is_xbox_pid(pid))) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_gulikit_named_device(const char *name)
+{
+    return contains_ci(name, "gulikit") || contains_ci(name, "guli");
+}
+
+static bool is_xpad_input_only_candidate(const char *bus, const char *vid,
+                                         const char *pid, const char *name,
+                                         const char *usb_busid)
+{
+    return usb_busid && usb_busid[0] &&
+           (strcmp(bus_label(bus), "USB") == 0) &&
+           (is_xpad_compatible_pid(vid, pid) ||
+            is_gulikit_named_device(name) ||
+            contains_ci(name, "xinput") ||
+            contains_ci(name, "x-box") ||
+            contains_ci(name, "xbox"));
+}
+
 static void steam_root_from_phys(const char *phys, char *out, size_t out_len)
 {
     snprintf(out, out_len, "%s", phys && phys[0] ? phys : "unknown");
@@ -454,6 +550,10 @@ static void logical_key_for_device(const device_info_t *dev, char *out, size_t o
         char root[TEXT_LEN];
         steam_root_from_phys(dev->phys, root, sizeof(root));
         snprintf(out, out_len, "steam:%s:%s:%s", dev->vid, dev->pid, root);
+    } else if (dev && !dev->hidraw[0] && dev->usb_busid[0]) {
+        snprintf(out, out_len, "usb:%s", dev->usb_busid);
+    } else if (dev && !dev->hidraw[0] && dev->inputs[0]) {
+        snprintf(out, out_len, "input:%s", dev->inputs);
     } else {
         snprintf(out, out_len, "hid:%s", dev->hidraw);
     }
@@ -467,6 +567,12 @@ static void logical_name_for_device(const device_info_t *dev, char *out, size_t 
         snprintf(out, out_len, "Sony DS5 Controller");
     } else if (is_ds4_device(dev)) {
         snprintf(out, out_len, "Sony DS4 Controller");
+    } else if (is_gulikit_named_device(dev->name)) {
+        snprintf(out, out_len, "Gulikit Gamepad");
+    } else if (is_xbox_device(dev)) {
+        snprintf(out, out_len, "Microsoft Xbox Controller");
+    } else if (dev && !dev->hidraw[0] && is_xpad_compatible_pid(dev->vid, dev->pid)) {
+        snprintf(out, out_len, "XInput-compatible Gamepad");
     } else {
         snprintf(out, out_len, "%s", dev->name[0] ? dev->name : "Unnamed HID device");
     }
@@ -607,12 +713,19 @@ static void enumerate_devices(scan_result_t *result)
             usb_busid_from_input_path(input_path, usb_busid, sizeof(usb_busid));
 
             char event_names[TEXT_LEN] = {0};
+            char input_node[64] = {0};
             DIR *one_input = opendir(input_path);
             if (one_input) {
                 struct dirent *child;
                 while ((child = readdir(one_input)) != NULL) {
-                    if (starts_with(child->d_name, "event") || starts_with(child->d_name, "js")) {
+                    if (starts_with(child->d_name, "js")) {
                         append_unique(event_names, sizeof(event_names), child->d_name);
+                        snprintf(input_node, sizeof(input_node), "/dev/input/%s", child->d_name);
+                    } else if (starts_with(child->d_name, "event")) {
+                        append_unique(event_names, sizeof(event_names), child->d_name);
+                        if (!input_node[0]) {
+                            snprintf(input_node, sizeof(input_node), "/dev/input/%s", child->d_name);
+                        }
                     }
                 }
                 closedir(one_input);
@@ -622,6 +735,25 @@ static void enumerate_devices(scan_result_t *result)
             snprintf(hidraw_path, sizeof(hidraw_path), "%s/device/hidraw", input_path);
             DIR *hidraw_dir = opendir(hidraw_path);
             if (!hidraw_dir) {
+                if (is_xpad_input_only_candidate(bus, vid, pid, name, usb_busid)) {
+                    device_info_t *dev = find_or_add_input_device(result, input_ent->d_name, usb_busid);
+                    if (dev) {
+                        if (!dev->node[0]) {
+                            snprintf(dev->node, sizeof(dev->node), "%s",
+                                     input_node[0] ? input_node : input_path);
+                        }
+                        if (!dev->name[0]) snprintf(dev->name, sizeof(dev->name), "%s", name);
+                        if (!dev->phys[0]) snprintf(dev->phys, sizeof(dev->phys), "%s", phys);
+                        if (!dev->bus[0]) snprintf(dev->bus, sizeof(dev->bus), "%s", bus);
+                        if (!dev->vid[0]) snprintf(dev->vid, sizeof(dev->vid), "%s", vid);
+                        if (!dev->pid[0]) snprintf(dev->pid, sizeof(dev->pid), "%s", pid);
+                        if (!dev->version[0]) snprintf(dev->version, sizeof(dev->version), "%s", version);
+                        if (!dev->mac[0]) snprintf(dev->mac, sizeof(dev->mac), "%s", uniq);
+                        if (!dev->usb_busid[0]) snprintf(dev->usb_busid, sizeof(dev->usb_busid), "%s", usb_busid);
+                        append_unique(dev->inputs, sizeof(dev->inputs), input_ent->d_name);
+                        append_unique(dev->events, sizeof(dev->events), event_names);
+                    }
+                }
                 continue;
             }
 
@@ -1400,6 +1532,8 @@ static const char *bridge_kind_for_item(const logical_device_t *item)
     if (strcmp(item->vid, "054c") == 0 && strcmp(item->pid, "0ce6") == 0) return "ds5";
     if (strcmp(item->vid, "054c") == 0 &&
         (strcmp(item->pid, "09cc") == 0 || strcmp(item->pid, "05c4") == 0)) return "ds4";
+    if (strcmp(item->vid, "045e") == 0 &&
+        (is_xbox_pid(item->pid) || contains_ci(item->name, "xbox"))) return "xbox";
     return "hid";
 }
 
