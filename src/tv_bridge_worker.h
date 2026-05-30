@@ -10,10 +10,14 @@ typedef enum {
 } tv_bridge_kind_t;
 
 typedef enum {
-    TV_BRIDGE_AUDIO_OFF = 0,
-    TV_BRIDGE_AUDIO_SPEAKER = 1,
-    TV_BRIDGE_AUDIO_HEADSET = 2,
-    TV_BRIDGE_AUDIO_BOTH = 3
+    // Auto: no patching of route/volume/enable bits — let the host (game)
+    // drive everything. Only the latency byte (BT 0x91 timing block) is
+    // still patched. This is the new default.
+    TV_BRIDGE_AUDIO_AUTO = 0,
+    TV_BRIDGE_AUDIO_OFF = 1,
+    TV_BRIDGE_AUDIO_SPEAKER = 2,
+    TV_BRIDGE_AUDIO_HEADSET = 3,
+    TV_BRIDGE_AUDIO_BOTH = 4
 } tv_bridge_audio_mode_t;
 
 typedef struct {

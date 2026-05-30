@@ -712,6 +712,7 @@ static void update_row_styles(void)
 static const char *audio_mode_name(tv_bridge_audio_mode_t mode)
 {
     switch (mode) {
+        case TV_BRIDGE_AUDIO_AUTO: return "Auto";
         case TV_BRIDGE_AUDIO_SPEAKER: return "Speaker";
         case TV_BRIDGE_AUDIO_HEADSET: return "Headset";
         case TV_BRIDGE_AUDIO_BOTH: return "Speaker + headset";
@@ -725,7 +726,7 @@ static tv_bridge_worker_settings_t default_settings_for_item(const logical_devic
     tv_bridge_worker_settings_t settings;
     memset(&settings, 0, sizeof(settings));
     settings.kind = TV_BRIDGE_KIND_HID;
-    settings.audio_mode = TV_BRIDGE_AUDIO_OFF;
+    settings.audio_mode = TV_BRIDGE_AUDIO_AUTO;
     settings.latency_ms = 96;
     settings.haptics_gain_centi = 100;
     settings.headset_volume_percent = 100;
@@ -897,17 +898,18 @@ static int detail_add_audio_modes(lv_obj_t *parent, const tv_bridge_worker_setti
     detail_label(parent, "Audio output", 0, y, width, &lv_font_montserrat_16, lv_color_hex(0xf5f8fa));
     y += 30;
 
-    const char *labels[] = {"Off", "Speaker", "Headset", "Both"};
+    const char *labels[] = {"Auto", "Off", "Speaker", "Headset", "Both"};
     const int modes[] = {
+        TV_BRIDGE_AUDIO_AUTO,
         TV_BRIDGE_AUDIO_OFF,
         TV_BRIDGE_AUDIO_SPEAKER,
         TV_BRIDGE_AUDIO_HEADSET,
         TV_BRIDGE_AUDIO_BOTH
     };
     int gap = 8;
-    int button_w = (width - gap * 3) / 4;
-    if (button_w < 82) button_w = 82;
-    for (int i = 0; i < 4; ++i) {
+    int button_w = (width - gap * 4) / 5;
+    if (button_w < 70) button_w = 70;
+    for (int i = 0; i < 5; ++i) {
         bool selected = settings && settings->audio_mode == (tv_bridge_audio_mode_t)modes[i];
         lv_obj_t *button = lv_btn_create(parent);
         lv_obj_set_pos(button, i * (button_w + gap), y);
@@ -1323,7 +1325,7 @@ static void make_bridge_busid(const logical_device_t *item, char *out, size_t ou
 {
     static unsigned seq;
     const char *kind = bridge_kind_for_item(item);
-    snprintf(out, out_len, "cmu-%s-%u", kind, ++seq);
+    snprintf(out, out_len, "ctm-%s-%u", kind, ++seq);
 }
 
 static bool add_session(const char *key, const char *busid, pid_t pid, int port,
@@ -1900,7 +1902,7 @@ static void build_ui(int width, int height)
     lv_obj_set_style_pad_all(header, 0, 0);
 
     lv_obj_t *title = lv_label_create(header);
-    lv_label_set_text(title, "CMU Device Bridge");
+    lv_label_set_text(title, "CTM Device Bridge");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xf5f8fa), 0);
     lv_obj_set_pos(title, 28, 20);
@@ -2011,7 +2013,7 @@ static int create_window(int *width, int *height)
         win_h = mode.h;
     }
 
-    g_window = SDL_CreateWindow("CMU Device Bridge",
+    g_window = SDL_CreateWindow("CTM Device Bridge",
                                 SDL_WINDOWPOS_UNDEFINED,
                                 SDL_WINDOWPOS_UNDEFINED,
                                 win_w,

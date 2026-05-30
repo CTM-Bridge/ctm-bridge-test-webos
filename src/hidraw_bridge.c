@@ -1,8 +1,8 @@
-/* ctm_hidraw_bridge -- single-/dev/hidrawN ↔ TCP relay using cmub protocol.
+/* ctm_hidraw_bridge -- single-/dev/hidrawN ↔ TCP relay using ctmb protocol.
  *
- * Built for use on the TV side of the CMU stack to expose a USB-HID device
+ * Built for use on the TV side of the CTM stack to expose a USB-HID device
  * (specifically the Valve Steam Controller "puck", VID 0x28de PID 0x1304)
- * to a Windows host that runs cmu-usbip and re-presents it as a virtual
+ * to a Windows host that runs ctm-usbip and re-presents it as a virtual
  * USB device. Same protocol shape as the existing BT bridge in main.c
  * (ctm_bridge_protocol.h) so the Windows side does not need a new code
  * path -- only a new physical backend that points at this TCP listener
@@ -139,9 +139,9 @@ static int readn(int fd, void *buf, size_t n) {
 
 static int send_msg(int fd, uint16_t type, uint32_t flags, uint32_t seq, uint32_t request_id,
                     const void *payload, uint32_t payload_len) {
-    cmub_header_t hdr = {0};
-    hdr.magic = CMUB_MAGIC;
-    hdr.version = CMUB_VERSION;
+    ctmb_header_t hdr = {0};
+    hdr.magic = CTMB_MAGIC;
+    hdr.version = CTMB_VERSION;
     hdr.type = type;
     hdr.flags = flags;
     hdr.sequence = seq;
@@ -159,7 +159,7 @@ static uint32_t hid_item_u32(const uint8_t *p, size_t n) {
     return v;
 }
 
-static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, cmub_device_caps_t *caps) {
+static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, ctmb_device_caps_t *caps) {
     uint32_t report_size = 0, report_count = 0, report_id = 0;
     uint32_t max_in = 0, max_out = 0, max_feature = 0;
     for (uint32_t i = 0; i < desc_len;) {
@@ -209,7 +209,7 @@ static uint32_t read_report_descriptor(int fd, uint8_t *out, uint32_t out_cap) {
     return (uint32_t)desc_size;
 }
 
-static int open_hidraw(const char *path, cmub_device_caps_t *caps_out) {
+static int open_hidraw(const char *path, ctmb_device_caps_t *caps_out) {
     int fd = open(path, O_RDWR | O_NONBLOCK);
     if (fd < 0) return -1;
     memset(caps_out, 0, sizeof(*caps_out));
@@ -229,11 +229,11 @@ static int open_hidraw(const char *path, cmub_device_caps_t *caps_out) {
 }
 
 static int handle_client(int cli, const char *dev_path) {
-    cmub_device_caps_t caps;
+    ctmb_device_caps_t caps;
     int hfd = open_hidraw(dev_path, &caps);
     if (hfd < 0) {
         log_line("open %s failed: %s", dev_path, strerror(errno));
-        send_msg(cli, CMUB_MSG_ERROR, 0, 0, 0, "hidraw open failed", 18);
+        send_msg(cli, CTMB_MSG_ERROR, 0, 0, 0, "hidraw open failed", 18);
         return -1;
     }
     log_line("opened %s vid=%04x pid=%04x bus=%04x name=\"%s\"",
@@ -245,7 +245,7 @@ static int handle_client(int cli, const char *dev_path) {
         derive_report_lengths(report_desc, report_desc_len, &caps);
     }
 
-    cmub_hid_descriptor_info_t desc_info;
+    ctmb_hid_descriptor_info_t desc_info;
     memset(&desc_info, 0, sizeof(desc_info));
     desc_info.report_descriptor_len = report_desc_len;
     uint32_t hello_len = (uint32_t)(sizeof(caps) + sizeof(desc_info) + report_desc_len);
@@ -261,7 +261,7 @@ static int handle_client(int cli, const char *dev_path) {
     }
 
     /* HELLO carries caps plus the real HID report descriptor when available. */
-    if (send_msg(cli, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, 0, hello, hello_len) < 0) {
+    if (send_msg(cli, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, 0, hello, hello_len) < 0) {
         log_line("HELLO send failed: %s", strerror(errno));
         free(hello);
         close(hfd); return -1;
@@ -284,17 +284,17 @@ static int handle_client(int cli, const char *dev_path) {
         if (fds[0].revents & POLLIN) {
             ssize_t r = read(hfd, buf, sizeof(buf));
             if (r > 0) {
-                if (send_msg(cli, CMUB_MSG_INPUT_REPORT, 0, ++seq_in, 0, buf, (uint32_t)r) < 0) break;
+                if (send_msg(cli, CTMB_MSG_INPUT_REPORT, 0, ++seq_in, 0, buf, (uint32_t)r) < 0) break;
             } else if (r < 0 && errno != EAGAIN && errno != EINTR) {
                 log_line("hidraw read failed: %s", strerror(errno));
                 break;
             }
         }
         if (fds[1].revents & POLLIN) {
-            cmub_header_t hdr;
+            ctmb_header_t hdr;
             int rr = readn(cli, &hdr, sizeof(hdr));
             if (rr <= 0) { log_line("client closed"); break; }
-            if (hdr.magic != CMUB_MAGIC || hdr.payload_len > CMUB_MAX_PAYLOAD) {
+            if (hdr.magic != CTMB_MAGIC || hdr.payload_len > CTMB_MAX_PAYLOAD) {
                 log_line("bad header magic=%08x len=%u", hdr.magic, hdr.payload_len);
                 break;
             }
@@ -306,14 +306,14 @@ static int handle_client(int cli, const char *dev_path) {
             }
 
             switch (hdr.type) {
-                case CMUB_MSG_OUTPUT_REPORT: {
+                case CTMB_MSG_OUTPUT_REPORT: {
                     if (hdr.payload_len) {
                         ssize_t w = write(hfd, payload, hdr.payload_len);
                         if (w < 0) log_line("hidraw write failed: %s", strerror(errno));
                     }
                     break;
                 }
-                case CMUB_MSG_FEATURE_GET: {
+                case CTMB_MSG_FEATURE_GET: {
                     /* payload[0] = report id; payload_len is the requested feature size. */
                     if (hdr.payload_len >= 1) {
                         uint8_t rb[MAX_HID_REPORT];
@@ -323,18 +323,18 @@ static int handle_client(int cli, const char *dev_path) {
                         memcpy(rb, payload, report_len);
                         int n = ioctl(hfd, HIDIOCGFEATURE(report_len), rb);
                         if (n >= 0) {
-                            send_msg(cli, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK,
+                            send_msg(cli, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
                                      0, hdr.request_id, rb, (uint32_t)n);
                         } else {
                             log_line("HIDIOCGFEATURE failed report=0x%02x len=%u: %s",
                                      payload[0], (unsigned)report_len, strerror(errno));
-                            send_msg(cli, CMUB_MSG_FEATURE_REPORT, 0,
+                            send_msg(cli, CTMB_MSG_FEATURE_REPORT, 0,
                                      0, hdr.request_id, NULL, 0);
                         }
                     }
                     break;
                 }
-                case CMUB_MSG_FEATURE_SET: {
+                case CTMB_MSG_FEATURE_SET: {
                     int ok = 0;
                     if (hdr.payload_len) {
                         int n = ioctl(hfd, HIDIOCSFEATURE(hdr.payload_len), payload);
@@ -344,7 +344,7 @@ static int handle_client(int cli, const char *dev_path) {
                             log_line("HIDIOCSFEATURE failed: %s", strerror(errno));
                         }
                     }
-                    send_msg(cli, CMUB_MSG_FEATURE_REPORT, ok ? CMUB_FLAG_OK : 0,
+                    send_msg(cli, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0,
                              0, hdr.request_id, NULL, 0);
                     break;
                 }
@@ -507,7 +507,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    /* Dial-out mode: connect to a remote cmu-usbip BridgeBackend listener
+    /* Dial-out mode: connect to a remote ctm-usbip BridgeBackend listener
        and keep retrying with backoff until the user kills us. */
     if (connect_host) {
         char host_buf[128] = {0};

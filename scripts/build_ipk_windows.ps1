@@ -17,7 +17,7 @@ $SourceDir = Split-Path -Parent $ScriptDir
 $WorkspaceDir = Split-Path -Parent $SourceDir
 $RootDistDir = Join-Path $WorkspaceDir 'dist'
 if (-not $WorkDir) {
-    $WorkDir = Join-Path $env:TEMP 'cmu-bridge-test-webos-build'
+    $WorkDir = Join-Path $env:TEMP 'ctm-bridge-test-webos-build'
 }
 
 function Find-FirstExisting([string[]]$Paths) {
@@ -187,4 +187,4 @@ foreach ($ipk in $ipks) {
 }
 
 Write-Host 'IPK output:'
-Get-ChildItem -LiteralPath $RootDistDir -Filter 'com.local.cmubridge_*.ipk' -File | Select-Object -ExpandProperty FullName
+Get-ChildItem -LiteralPath $RootDistDir -Filter 'com.local.ctmbridge_*.ipk' -File | Select-Object -ExpandProperty FullName

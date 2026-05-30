@@ -201,8 +201,8 @@ static int parse_u32(const char *text, unsigned int *out) {
 
 static void load_config_file(app_config_t *cfg) {
     const char *paths[] = {
-        "/media/developer/apps/usr/palm/applications/com.local.cmubridge/test.conf",
-        "/tmp/cmu-bridge-test.conf",
+        "/media/developer/apps/usr/palm/applications/com.local.ctmbridge/test.conf",
+        "/tmp/ctm-bridge-test.conf",
         NULL
     };
     char line[256];
@@ -924,10 +924,10 @@ static int recv_all(int fd, void *data, size_t len) {
 }
 
 static int send_msg(int fd, uint16_t type, uint32_t flags, uint32_t request_id, const void *payload, size_t len) {
-    cmub_header_t h;
+    ctmb_header_t h;
     memset(&h, 0, sizeof(h));
-    h.magic = CMUB_MAGIC;
-    h.version = CMUB_VERSION;
+    h.magic = CTMB_MAGIC;
+    h.version = CTMB_VERSION;
     h.type = type;
     h.flags = flags;
     h.timestamp_us = now_us();
@@ -942,10 +942,10 @@ static int send_msg(int fd, uint16_t type, uint32_t flags, uint32_t request_id, 
     return rc;
 }
 
-static int recv_msg(int fd, cmub_header_t *h, uint8_t **payload) {
+static int recv_msg(int fd, ctmb_header_t *h, uint8_t **payload) {
     *payload = NULL;
     if (recv_all(fd, h, sizeof(*h)) != 0) return -1;
-    if (h->magic != CMUB_MAGIC || h->version != CMUB_VERSION || h->payload_len > CMUB_MAX_PAYLOAD) return -1;
+    if (h->magic != CTMB_MAGIC || h->version != CTMB_VERSION || h->payload_len > CTMB_MAX_PAYLOAD) return -1;
     if (h->payload_len) {
         *payload = (uint8_t *)malloc(h->payload_len);
         if (!*payload) return -1;
@@ -1085,7 +1085,7 @@ static void *input_thread_main(void *arg) {
                 if (last_sent_us != 0) {
                     gap_ms = (double)(now - last_sent_us) / 1000.0;
                 }
-                if (send_msg(ctx->sock, CMUB_MSG_INPUT_REPORT, CMUB_FLAG_OK, 0, buf, (size_t)n) != 0) {
+                if (send_msg(ctx->sock, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, 0, buf, (size_t)n) != 0) {
                     log_line("input send failed");
                     g_running = 0;
                     break;
@@ -1110,8 +1110,8 @@ static int hid_write_report(hid_point_t *hid, uint8_t *data, size_t len) {
     return n == (ssize_t)len ? 0 : -1;
 }
 
-static int should_pace(const cmub_host_config_t *cfg, const cmub_header_t *h, const uint8_t *payload, size_t len) {
-    if ((h->flags & CMUB_FLAG_PACED) != 0) return 1;
+static int should_pace(const ctmb_host_config_t *cfg, const ctmb_header_t *h, const uint8_t *payload, size_t len) {
+    if ((h->flags & CTMB_FLAG_PACED) != 0) return 1;
     if (!payload || len == 0) return 0;
     for (int i = 0; i < cfg->paced_report_count && i < 16; i++) {
         if (payload[0] == cfg->paced_report_ids[i]) return 1;
@@ -1160,14 +1160,14 @@ static void drain_paced(hid_point_t *hid, queued_report_t *q, int *head, int *co
 
 static void redirect_stderr(void) {
     const char *paths[] = {
-        "/tmp/cmu-bridge-test.log",
-        "/media/developer/apps/usr/palm/applications/com.local.cmubridge/log.txt",
+        "/tmp/ctm-bridge-test.log",
+        "/media/developer/apps/usr/palm/applications/com.local.ctmbridge/log.txt",
         NULL
     };
     for (int i = 0; paths[i]; i++) {
         if (freopen(paths[i], "w", stderr)) {
             setvbuf(stderr, NULL, _IONBF, 0);
-            log_line("CMU Bridge Test log started");
+            log_line("CTM Bridge Test log started");
             return;
         }
     }
@@ -1228,7 +1228,7 @@ static void *ui_thread_main(void *arg) {
         return NULL;
     }
 
-    SDL_Window *win = SDL_CreateWindow("CMU Bridge Test",
+    SDL_Window *win = SDL_CreateWindow("CTM Bridge Test",
                                        SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED,
                                        UI_W,
@@ -1299,7 +1299,7 @@ static void *ui_thread_main(void *arg) {
         SDL_SetRenderDrawColor(ren, st.tcp_connected ? 52 : 90, st.tcp_connected ? 128 : 54, st.tcp_connected ? 84 : 54, 255);
         SDL_Rect top = {0, 0, UI_W, 64};
         SDL_RenderFillRect(ren, &top);
-        ui_text(ren, title_font, "CMU Bridge Test", 32, 16, (SDL_Color){245, 248, 250, 255});
+        ui_text(ren, title_font, "CTM Bridge Test", 32, 16, (SDL_Color){245, 248, 250, 255});
 
         char line[256];
         snprintf(line, sizeof(line), "%s", st.state[0] ? st.state : "starting");
@@ -1361,7 +1361,7 @@ static void *ui_thread_main(void *arg) {
 int main(int argc, char **argv) {
     app_config_t cfg;
     hid_point_t hid;
-    cmub_host_config_t host_cfg;
+    ctmb_host_config_t host_cfg;
     queued_report_t paced_q[PACED_QUEUE_CAP];
     int paced_head = 0;
     int paced_count = 0;
@@ -1430,7 +1430,7 @@ int main(int argc, char **argv) {
     status_set_tcp(1);
     status_set_state("connected", "Waiting for host config");
 
-    cmub_device_caps_t caps;
+    ctmb_device_caps_t caps;
     memset(&caps, 0, sizeof(caps));
     caps.vendor_id = hid.vid;
     caps.product_id = hid.pid;
@@ -1444,7 +1444,7 @@ int main(int argc, char **argv) {
     snprintf(caps.serial, sizeof(caps.serial), "%s", hid.serial);
     snprintf(caps.product, sizeof(caps.product), "%s", hid.product);
     snprintf(caps.manufacturer, sizeof(caps.manufacturer), "hidraw");
-    if (send_msg(sock, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, &caps, sizeof(caps)) != 0) {
+    if (send_msg(sock, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, &caps, sizeof(caps)) != 0) {
         status_set_state("error", "HELLO send failed");
         log_line("hello send failed");
         close(sock);
@@ -1455,9 +1455,9 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    cmub_header_t h;
+    ctmb_header_t h;
     uint8_t *payload = NULL;
-    if (recv_msg(sock, &h, &payload) != 0 || h.type != CMUB_MSG_HOST_CONFIG ||
+    if (recv_msg(sock, &h, &payload) != 0 || h.type != CTMB_MSG_HOST_CONFIG ||
         h.payload_len < sizeof(host_cfg)) {
         status_set_state("error", "Host config receive failed");
         log_line("host config receive failed");
@@ -1545,7 +1545,7 @@ int main(int argc, char **argv) {
                 free(payload);
                 break;
             }
-            if (h.type == CMUB_MSG_OUTPUT_REPORT) {
+            if (h.type == CTMB_MSG_OUTPUT_REPORT) {
                 if (should_pace(&host_cfg, &h, payload, h.payload_len)) {
                     queue_paced(paced_q, &paced_head, &paced_count, payload, h.payload_len, &paced_drops);
                 } else if (hid_write_report(&hid, payload, h.payload_len) == 0) {
@@ -1555,7 +1555,7 @@ int main(int argc, char **argv) {
                     log_line("hid output write failed errno=%d report=0x%02x len=%u",
                              errno, h.payload_len ? payload[0] : 0, h.payload_len);
                 }
-            } else if (h.type == CMUB_MSG_FEATURE_GET) {
+            } else if (h.type == CTMB_MSG_FEATURE_GET) {
                 feature_gets++;
                 int ok = 0;
                 if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
@@ -1563,7 +1563,7 @@ int main(int argc, char **argv) {
                     memcpy(feature, payload, h.payload_len);
                     if (ioctl(hid.fd, HIDIOCGFEATURE(h.payload_len), feature) >= 0) {
                         ok = 1;
-                        if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK, h.request_id,
+                        if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK, h.request_id,
                                      feature, h.payload_len) != 0) {
                             g_running = 0;
                         }
@@ -1573,11 +1573,11 @@ int main(int argc, char **argv) {
                     feature_fails++;
                     log_line("feature get failed report=0x%02x len=%u errno=%d",
                              h.payload_len ? payload[0] : 0, h.payload_len, errno);
-                    if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
+                    if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
                         g_running = 0;
                     }
                 }
-            } else if (h.type == CMUB_MSG_FEATURE_SET) {
+            } else if (h.type == CTMB_MSG_FEATURE_SET) {
                 feature_gets++;
                 int ok = 0;
                 if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
@@ -1585,7 +1585,7 @@ int main(int argc, char **argv) {
                     memcpy(feature, payload, h.payload_len);
                     if (ioctl(hid.fd, HIDIOCSFEATURE(h.payload_len), feature) >= 0) {
                         ok = 1;
-                        if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK, h.request_id,
+                        if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK, h.request_id,
                                      NULL, 0) != 0) {
                             g_running = 0;
                         }
@@ -1595,11 +1595,11 @@ int main(int argc, char **argv) {
                     feature_fails++;
                     log_line("feature set failed report=0x%02x len=%u errno=%d",
                              h.payload_len ? payload[0] : 0, h.payload_len, errno);
-                    if (send_msg(sock, CMUB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
+                    if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
                         g_running = 0;
                     }
                 }
-            } else if (h.type == CMUB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
+            } else if (h.type == CTMB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
                 memcpy(&host_cfg, payload, sizeof(host_cfg));
             } else {
                 log_line("unexpected message type=%u len=%u", h.type, h.payload_len);

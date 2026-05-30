@@ -841,7 +841,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usbip listen failed port=%d errno=%d\n", port, errno);
         return 2;
     }
-    fprintf(stderr, "cmu usbip exporter listening on 0.0.0.0:%d\n", port);
+    fprintf(stderr, "ctm usbip exporter listening on 0.0.0.0:%d\n", port);
     while (g_running) {
         struct pollfd pfd;
         pfd.fd = server;

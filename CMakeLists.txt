@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.19)
-project(cmu_bridge_test VERSION 0.1.0 LANGUAGES C CXX)
+project(ctm_bridge_test VERSION 0.1.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -15,94 +15,94 @@ if(NOT EXISTS "${LVGL_ROOT}/src/lvgl.h")
   message(FATAL_ERROR "LVGL source not found at ${LVGL_ROOT}. Put LVGL under third_party/lvgl.")
 endif()
 
-set(CMU_PREBUILT_LVGL "" CACHE FILEPATH "Optional prebuilt libcmu_lvgl.a to link instead of compiling LVGL")
-if(CMU_PREBUILT_LVGL)
-  if(NOT EXISTS "${CMU_PREBUILT_LVGL}")
-    message(FATAL_ERROR "CMU_PREBUILT_LVGL does not exist: ${CMU_PREBUILT_LVGL}")
+set(CTM_PREBUILT_LVGL "" CACHE FILEPATH "Optional prebuilt libctm_lvgl.a to link instead of compiling LVGL")
+if(CTM_PREBUILT_LVGL)
+  if(NOT EXISTS "${CTM_PREBUILT_LVGL}")
+    message(FATAL_ERROR "CTM_PREBUILT_LVGL does not exist: ${CTM_PREBUILT_LVGL}")
   endif()
-  add_library(cmu_lvgl STATIC IMPORTED GLOBAL)
-  set_target_properties(cmu_lvgl PROPERTIES IMPORTED_LOCATION "${CMU_PREBUILT_LVGL}")
-  target_include_directories(cmu_lvgl INTERFACE
+  add_library(ctm_lvgl STATIC IMPORTED GLOBAL)
+  set_target_properties(ctm_lvgl PROPERTIES IMPORTED_LOCATION "${CTM_PREBUILT_LVGL}")
+  target_include_directories(ctm_lvgl INTERFACE
     "${LVGL_ROOT}"
     "${LVGL_ROOT}/src"
     "${CMAKE_SOURCE_DIR}/src/lvgl"
     ${SDL2_INCLUDE_DIRS}
   )
-  target_compile_definitions(cmu_lvgl INTERFACE LV_CONF_INCLUDE_SIMPLE)
+  target_compile_definitions(ctm_lvgl INTERFACE LV_CONF_INCLUDE_SIMPLE)
 else()
-  file(GLOB_RECURSE CMU_LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_ROOT}/src/*.c")
-  add_library(cmu_lvgl STATIC ${CMU_LVGL_SOURCES})
-  target_include_directories(cmu_lvgl PUBLIC
+  file(GLOB_RECURSE CTM_LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_ROOT}/src/*.c")
+  add_library(ctm_lvgl STATIC ${CTM_LVGL_SOURCES})
+  target_include_directories(ctm_lvgl PUBLIC
     "${LVGL_ROOT}"
     "${LVGL_ROOT}/src"
     "${CMAKE_SOURCE_DIR}/src/lvgl"
     ${SDL2_INCLUDE_DIRS}
   )
-  target_compile_definitions(cmu_lvgl PUBLIC LV_CONF_INCLUDE_SIMPLE)
-  target_compile_options(cmu_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
+  target_compile_definitions(ctm_lvgl PUBLIC LV_CONF_INCLUDE_SIMPLE)
+  target_compile_options(ctm_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
 endif()
 
-add_executable(cmu_bridge_test
+add_executable(ctm_bridge_test
   src/main.c
 )
 
-add_executable(cmu_bridge_lvgl_ui
+add_executable(ctm_bridge_lvgl_ui
   src/lvgl_ui.c
   src/tv_bridge_worker.c
 )
 
-add_executable(cmu_usbipd_webos
+add_executable(ctm_usbipd_webos
   src/usbip_exporter.c
 )
 
 # USB-HID bridge for the Steam Puck (or any /dev/hidrawN device) over TCP.
-# No SDL, no UI -- pure POSIX. Same cmub_ protocol as main.c so the Windows
+# No SDL, no UI -- pure POSIX. Same ctmb_ protocol as main.c so the Windows
 # side only needs a different physical backend pointing at this listener.
-add_executable(cmu_hidraw_bridge
+add_executable(ctm_hidraw_bridge
   src/hidraw_bridge.c
 )
-target_include_directories(cmu_hidraw_bridge PRIVATE src)
-target_link_libraries(cmu_hidraw_bridge PRIVATE pthread)
+target_include_directories(ctm_hidraw_bridge PRIVATE src)
+target_link_libraries(ctm_hidraw_bridge PRIVATE pthread)
 
-target_include_directories(cmu_bridge_test PRIVATE
+target_include_directories(ctm_bridge_test PRIVATE
   src
   ${SDL2_INCLUDE_DIRS}
   ${SDL2_TTF_INCLUDE_DIRS}
 )
-target_compile_options(cmu_bridge_test PRIVATE
+target_compile_options(ctm_bridge_test PRIVATE
   ${SDL2_CFLAGS_OTHER}
   ${SDL2_TTF_CFLAGS_OTHER}
 )
-target_link_directories(cmu_bridge_test PRIVATE
+target_link_directories(ctm_bridge_test PRIVATE
   ${SDL2_LIBRARY_DIRS}
   ${SDL2_TTF_LIBRARY_DIRS}
 )
-target_link_libraries(cmu_bridge_test PRIVATE
+target_link_libraries(ctm_bridge_test PRIVATE
   pthread
   ${SDL2_LIBRARIES}
   ${SDL2_TTF_LIBRARIES}
 )
 
-target_include_directories(cmu_bridge_lvgl_ui PRIVATE
+target_include_directories(ctm_bridge_lvgl_ui PRIVATE
   src
   ${SDL2_INCLUDE_DIRS}
   "${LVGL_ROOT}"
   "${LVGL_ROOT}/src"
 )
-target_compile_options(cmu_bridge_lvgl_ui PRIVATE
+target_compile_options(ctm_bridge_lvgl_ui PRIVATE
   ${SDL2_CFLAGS_OTHER}
 )
-target_link_directories(cmu_bridge_lvgl_ui PRIVATE
+target_link_directories(ctm_bridge_lvgl_ui PRIVATE
   ${SDL2_LIBRARY_DIRS}
 )
-target_link_libraries(cmu_bridge_lvgl_ui PRIVATE
+target_link_libraries(ctm_bridge_lvgl_ui PRIVATE
   pthread
   m
-  cmu_lvgl
+  ctm_lvgl
   ${SDL2_LIBRARIES}
 )
 
-target_link_libraries(cmu_usbipd_webos PRIVATE
+target_link_libraries(ctm_usbipd_webos PRIVATE
   pthread
 )
 
@@ -110,9 +110,9 @@ install(FILES deploy/webos/appinfo.json DESTINATION .)
 install(FILES "${CMAKE_SOURCE_DIR}/icon.png" DESTINATION . OPTIONAL)
 install(FILES "${CMAKE_SOURCE_DIR}/icon_large.png" DESTINATION . OPTIONAL)
 install(FILES "${CMAKE_SOURCE_DIR}/assets/font.ttf" DESTINATION assets)
-install(TARGETS cmu_bridge_lvgl_ui cmu_usbipd_webos cmu_hidraw_bridge DESTINATION bin)
+install(TARGETS ctm_bridge_lvgl_ui ctm_usbipd_webos ctm_hidraw_bridge DESTINATION bin)
 
-set(CPACK_PACKAGE_NAME "com.local.cmubridge")
+set(CPACK_PACKAGE_NAME "com.local.ctmbridge")
 set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}_${PROJECT_VERSION}_arm")
 set(CPACK_PACKAGE_DIRECTORY "${CMAKE_SOURCE_DIR}/dist")
 set(CPACK_GENERATOR "External")

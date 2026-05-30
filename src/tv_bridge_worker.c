@@ -140,11 +140,11 @@ static int recv_all(int fd, void *data, size_t len)
 static int send_msg(tv_bridge_worker_t *w, uint16_t type, uint32_t flags,
                     uint32_t request_id, const void *payload, size_t len)
 {
-    if (!w || w->sock < 0 || len > CMUB_MAX_PAYLOAD) return -1;
-    cmub_header_t h;
+    if (!w || w->sock < 0 || len > CTMB_MAX_PAYLOAD) return -1;
+    ctmb_header_t h;
     memset(&h, 0, sizeof(h));
-    h.magic = CMUB_MAGIC;
-    h.version = CMUB_VERSION;
+    h.magic = CTMB_MAGIC;
+    h.version = CTMB_VERSION;
     h.type = type;
     h.flags = flags;
     h.timestamp_us = now_us();
@@ -160,12 +160,12 @@ static int send_msg(tv_bridge_worker_t *w, uint16_t type, uint32_t flags,
     return rc;
 }
 
-static int recv_msg(int fd, cmub_header_t *h, uint8_t **payload)
+static int recv_msg(int fd, ctmb_header_t *h, uint8_t **payload)
 {
     *payload = NULL;
     if (recv_all(fd, h, sizeof(*h)) != 0) return -1;
-    if (h->magic != CMUB_MAGIC || h->version != CMUB_VERSION ||
-        h->payload_len > CMUB_MAX_PAYLOAD) {
+    if (h->magic != CTMB_MAGIC || h->version != CTMB_VERSION ||
+        h->payload_len > CTMB_MAX_PAYLOAD) {
         return -1;
     }
     if (h->payload_len) {
@@ -250,7 +250,7 @@ static uint32_t hid_item_u32(const uint8_t *p, size_t n)
     return v;
 }
 
-static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, cmub_device_caps_t *caps)
+static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, ctmb_device_caps_t *caps)
 {
     uint32_t report_size = 0, report_count = 0, report_id = 0;
     uint32_t max_in = 0, max_out = 0, max_feature = 0;
@@ -302,7 +302,7 @@ static uint32_t read_report_descriptor(int fd, uint8_t *out, uint32_t out_cap)
     return (uint32_t)desc_size;
 }
 
-static int open_hid(tv_bridge_worker_t *w, cmub_device_caps_t *caps,
+static int open_hid(tv_bridge_worker_t *w, ctmb_device_caps_t *caps,
                     uint8_t *report_desc, uint32_t *report_desc_len)
 {
     int fd = open(w->cfg.path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -409,10 +409,10 @@ static void release_evdev_grabs(tv_bridge_worker_t *w)
     w->evdev_grab_count = 0;
 }
 
-static int should_pace(const cmub_host_config_t *cfg, const cmub_header_t *h,
+static int should_pace(const ctmb_host_config_t *cfg, const ctmb_header_t *h,
                        const uint8_t *payload, size_t len)
 {
-    if ((h->flags & CMUB_FLAG_PACED) != 0) return 1;
+    if ((h->flags & CTMB_FLAG_PACED) != 0) return 1;
     if (!payload || len == 0) return 0;
     for (int i = 0; i < cfg->paced_report_count && i < 16; i++) {
         if (payload[0] == cfg->paced_report_ids[i]) return 1;
@@ -517,6 +517,33 @@ static int apply_ds5_settings(uint8_t *data, size_t *len_io,
     int patched = 0;
     size_t pos = 2;
     size_t limit = len - 4;
+
+    /* AUTO: don't touch route, volume, audio-control bits, haptics gain.
+     * Only patch the latency byte (0x91 timing block). The game (host) is
+     * authority for everything else. */
+    if (settings->audio_mode == TV_BRIDGE_AUDIO_AUTO) {
+        uint8_t auto_latency = (uint8_t)settings->latency_ms;
+        if (auto_latency < 20) auto_latency = 20;
+        while (pos + 2 <= limit) {
+            uint8_t block_id = data[pos];
+            size_t payload_len = data[pos + 1];
+            size_t block_len = payload_len + 2;
+            if (block_id == 0 && payload_len == 0) break;
+            if (block_len > limit - pos) break;
+            if (block_id == 0x91 && payload_len >= 6) {
+                for (size_t i = 3; i <= 7; ++i) {
+                    if (data[pos + i] != auto_latency) {
+                        data[pos + i] = auto_latency;
+                        patched = 1;
+                    }
+                }
+            }
+            pos += block_len;
+        }
+        if (patched) sign_bt_output_report(data, len);
+        return 0;
+    }
+
     uint8_t audio_block = ds5_audio_block_for_mode(settings->audio_mode);
     uint8_t latency = (uint8_t)settings->latency_ms;
     uint8_t headset_volume = ds5_volume_raw_byte(settings->headset_volume_percent);
@@ -637,8 +664,14 @@ static int apply_ds4_settings(uint8_t *data, size_t len,
     uint8_t headset_volume = ds4_volume_raw_byte(settings->headset_volume_percent);
     uint8_t speaker_volume = ds4_volume_raw_byte(settings->speaker_volume_percent);
 
+    /* AUTO mode = frame passes through unmodified. DS4 BT 0x15 has no
+     * dedicated latency block we own, so AUTO is a pure no-touch path. */
+    if (settings->audio_mode == TV_BRIDGE_AUDIO_AUTO) {
+        return 0;
+    }
+
     /* OFF mode = no patching at all. Frame passes through unmodified.
-     * cmu-usbip emits BT[80]=0x00 by default; what the controller does
+     * ctm-usbip emits BT[80]=0x00 by default; what the controller does
      * with that is a separate "figure out true off" task. */
     if (settings->audio_mode == TV_BRIDGE_AUDIO_OFF) {
         return 0;
@@ -776,7 +809,7 @@ static void *input_thread_main(void *arg)
             uint8_t buf[MAX_REPORT];
             ssize_t n = read(w->hid_fd, buf, sizeof(buf));
             if (n > 0) {
-                if (send_msg(w, CMUB_MSG_INPUT_REPORT, CMUB_FLAG_OK, 0, buf, (size_t)n) != 0) {
+                if (send_msg(w, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, 0, buf, (size_t)n) != 0) {
                     w->stop = 1;
                     break;
                 }
@@ -789,10 +822,10 @@ static void *input_thread_main(void *arg)
     return NULL;
 }
 
-static int send_hello(tv_bridge_worker_t *w, const cmub_device_caps_t *caps,
+static int send_hello(tv_bridge_worker_t *w, const ctmb_device_caps_t *caps,
                       const uint8_t *report_desc, uint32_t report_desc_len)
 {
-    cmub_hid_descriptor_info_t desc_info;
+    ctmb_hid_descriptor_info_t desc_info;
     memset(&desc_info, 0, sizeof(desc_info));
     desc_info.report_descriptor_len = report_desc_len;
 
@@ -804,7 +837,7 @@ static int send_hello(tv_bridge_worker_t *w, const cmub_device_caps_t *caps,
     if (report_desc_len) {
         memcpy(hello + sizeof(*caps) + sizeof(desc_info), report_desc, report_desc_len);
     }
-    int rc = send_msg(w, CMUB_MSG_HELLO, CMUB_FLAG_OK, 0, hello, hello_len);
+    int rc = send_msg(w, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, hello, hello_len);
     free(hello);
     return rc;
 }
@@ -812,8 +845,8 @@ static int send_hello(tv_bridge_worker_t *w, const cmub_device_caps_t *caps,
 static void *worker_main(void *arg)
 {
     tv_bridge_worker_t *w = (tv_bridge_worker_t *)arg;
-    cmub_device_caps_t caps;
-    cmub_host_config_t host_cfg;
+    ctmb_device_caps_t caps;
+    ctmb_host_config_t host_cfg;
     uint8_t report_desc[MAX_REPORT_DESCRIPTOR];
     uint32_t report_desc_len = 0;
     queued_report_t paced_q[PACED_QUEUE_CAP];
@@ -846,9 +879,9 @@ static void *worker_main(void *arg)
         return NULL;
     }
 
-    cmub_header_t h;
+    ctmb_header_t h;
     uint8_t *payload = NULL;
-    if (recv_msg(w->sock, &h, &payload) != 0 || h.type != CMUB_MSG_HOST_CONFIG ||
+    if (recv_msg(w->sock, &h, &payload) != 0 || h.type != CTMB_MSG_HOST_CONFIG ||
         h.payload_len < sizeof(host_cfg)) {
         fprintf(stderr, "bridge worker host config failed\n");
         free(payload);
@@ -904,13 +937,13 @@ static void *worker_main(void *arg)
             free(payload);
             break;
         }
-        if (h.type == CMUB_MSG_OUTPUT_REPORT) {
+        if (h.type == CTMB_MSG_OUTPUT_REPORT) {
             if (should_pace(&host_cfg, &h, payload, h.payload_len)) {
                 queue_paced(paced_q, &paced_head, &paced_count, payload, h.payload_len);
             } else {
                 (void)hid_write_report(w, payload, h.payload_len);
             }
-        } else if (h.type == CMUB_MSG_FEATURE_GET) {
+        } else if (h.type == CTMB_MSG_FEATURE_GET) {
             int ok = 0;
             if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
                 uint8_t feature[MAX_REPORT];
@@ -919,14 +952,14 @@ static void *worker_main(void *arg)
                 int ioctl_rc = ioctl(w->hid_fd, HIDIOCGFEATURE(h.payload_len), feature);
                 pthread_mutex_unlock(&w->hid_mutex);
                 if (ioctl_rc >= 0) {
-                    ok = send_msg(w, CMUB_MSG_FEATURE_REPORT, CMUB_FLAG_OK,
+                    ok = send_msg(w, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
                                   h.request_id, feature, h.payload_len) == 0;
                 }
             }
             if (!ok) {
-                (void)send_msg(w, CMUB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0);
+                (void)send_msg(w, CTMB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0);
             }
-        } else if (h.type == CMUB_MSG_FEATURE_SET) {
+        } else if (h.type == CTMB_MSG_FEATURE_SET) {
             int ok = 0;
             if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
                 uint8_t feature[MAX_REPORT];
@@ -935,9 +968,9 @@ static void *worker_main(void *arg)
                 ok = ioctl(w->hid_fd, HIDIOCSFEATURE(h.payload_len), feature) >= 0;
                 pthread_mutex_unlock(&w->hid_mutex);
             }
-            (void)send_msg(w, CMUB_MSG_FEATURE_REPORT, ok ? CMUB_FLAG_OK : 0,
+            (void)send_msg(w, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0,
                            h.request_id, NULL, 0);
-        } else if (h.type == CMUB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
+        } else if (h.type == CTMB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
             memcpy(&host_cfg, payload, sizeof(host_cfg));
             if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
         }

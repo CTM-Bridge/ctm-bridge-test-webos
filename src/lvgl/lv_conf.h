@@ -1,5 +1,5 @@
 /**
- * LVGL config for the CMU native webOS UI.
+ * LVGL config for the CTM native webOS UI.
  */
 #ifndef LV_CONF_H
 #define LV_CONF_H
