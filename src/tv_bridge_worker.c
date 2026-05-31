@@ -2,6 +2,7 @@
 
 #include "tv_bridge_worker.h"
 #include "ctm_bridge_protocol.h"
+#include "enet_transport.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -76,6 +77,14 @@ typedef struct rd_t_local rd_t;
 #define PACED_QUEUE_CAP 32
 #define MAX_EVDEV_GRABS 16
 
+/* Additive transport selector: the dual-probe loop in worker_main picks ENet
+ * (UDP) when the Windows agent runs with --enet, otherwise the unchanged TCP
+ * socket. send/recv route through whichever is live. Mirrors src/main.c. */
+typedef enum {
+    TV_TRANSPORT_TCP = 0,
+    TV_TRANSPORT_ENET = 1
+} tv_transport_kind_t;
+
 typedef struct {
     uint8_t data[MAX_REPORT];
     size_t len;
@@ -92,7 +101,9 @@ struct tv_bridge_worker {
     pthread_t input_thread;
     int input_thread_started;
     volatile int stop;
-    int sock;
+    tv_transport_kind_t transport;
+    int sock;                    /* TV_TRANSPORT_TCP */
+    ctm_enet_client_t *enet;     /* TV_TRANSPORT_ENET (process-owned client) */
     int hid_fd;
     int wake_pipe[2];
     pthread_mutex_t send_mutex;
@@ -109,6 +120,23 @@ static uint64_t now_us(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+/* ENet is process-global. enet_initialize() is idempotent-safe to call once and
+ * leave initialized for the process lifetime (no refcount), so we run it under
+ * pthread_once -- multiple workers in this process share one initialization and
+ * we never deinit (process exit reclaims it). g_enet_ready is set only when the
+ * library actually came up; if not, workers run TCP-only. */
+static pthread_once_t g_enet_once = PTHREAD_ONCE_INIT;
+static int g_enet_ready = 0;
+
+static void enet_global_init_once(void)
+{
+    if (enet_client_global_init() == 0) {
+        g_enet_ready = 1;
+    } else {
+        fprintf(stderr, "bridge worker enet_initialize failed; ENet probe disabled, TCP only\n");
+    }
 }
 
 static int send_all(int fd, const void *data, size_t len)
@@ -140,7 +168,17 @@ static int recv_all(int fd, void *data, size_t len)
 static int send_msg(tv_bridge_worker_t *w, uint16_t type, uint32_t flags,
                     uint32_t request_id, const void *payload, size_t len)
 {
-    if (!w || w->sock < 0 || len > CTMB_MAX_PAYLOAD) return -1;
+    if (!w || len > CTMB_MAX_PAYLOAD) return -1;
+
+    /* ENet path: enet_client_send_msg is thread-safe (queues to an outbox the
+     * service pump drains on the worker thread), so the input thread may call
+     * it directly. It stamps its own header/sequence, matching the TCP framing
+     * byte-for-byte. */
+    if (w->transport == TV_TRANSPORT_ENET) {
+        return enet_client_send_msg(w->enet, type, flags, request_id, payload, len);
+    }
+
+    if (w->sock < 0) return -1;
     ctmb_header_t h;
     memset(&h, 0, sizeof(h));
     h.magic = CTMB_MAGIC;
@@ -206,6 +244,57 @@ static int connect_tcp(const char *host, int port)
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     }
     return fd;
+}
+
+/* Pop one received framed message over whichever transport is live. Returns 1
+ * if a message was available (fills *h/*payload, caller frees *payload), 0 if
+ * none right now (ENet only), -1 if the link dropped. Mirrors src/main.c. */
+static int worker_recv_msg(tv_bridge_worker_t *w, ctmb_header_t *h, uint8_t **payload)
+{
+    *payload = NULL;
+    if (w->transport == TV_TRANSPORT_ENET) {
+        return enet_client_recv_msg(w->enet, h, payload);
+    }
+    if (recv_msg(w->sock, h, payload) != 0) {
+        return -1;
+    }
+    return 1;
+}
+
+/* Continuous dual-probe: try ENet (UDP host:port) first with a short timeout,
+ * then TCP, looping until one connects or the worker is stopped. On success
+ * sets w->transport (+ w->sock for TCP) and logs which transport won. Mirrors
+ * the probe loop in src/main.c so ENet and TCP servers both just work. Returns
+ * 0 on connect, -1 if stopped before connecting. */
+static int worker_connect_dual_probe(tv_bridge_worker_t *w)
+{
+    while (!w->stop) {
+        /* 1) ENet first, brief timeout. */
+        if (w->enet && enet_client_connect(w->enet, w->cfg.host, w->cfg.port, 400) == 0) {
+            w->transport = TV_TRANSPORT_ENET;
+            w->sock = -1;
+            fprintf(stderr, "bridge worker connected via ENet/UDP host=%s port=%d\n",
+                    w->cfg.host, w->cfg.port);
+            return 0;
+        }
+
+        /* 2) Fall back to TCP. */
+        int sock = connect_tcp(w->cfg.host, w->cfg.port);
+        if (sock >= 0) {
+            w->transport = TV_TRANSPORT_TCP;
+            w->sock = sock;
+            fprintf(stderr, "bridge worker connected via TCP host=%s port=%d\n",
+                    w->cfg.host, w->cfg.port);
+            return 0;
+        }
+
+        /* Neither answered; back off briefly and probe again (never give up
+         * while running). */
+        for (int slept = 0; slept < 500 && !w->stop; slept += 50) {
+            usleep(50000);
+        }
+    }
+    return -1;
 }
 
 static int read_text_file(const char *path, char *out, size_t out_len)
@@ -842,13 +931,109 @@ static int send_hello(tv_bridge_worker_t *w, const ctmb_device_caps_t *caps,
     return rc;
 }
 
-static void *worker_main(void *arg)
+/* Dispatch one received bridge message (output/feature/host-config). Shared by
+ * the TCP and ENet paths so behaviour is identical regardless of transport. */
+static void worker_handle_message(tv_bridge_worker_t *w, ctmb_host_config_t *host_cfg,
+                                  queued_report_t *paced_q, int *paced_head, int *paced_count,
+                                  const ctmb_header_t *h, uint8_t *payload)
 {
-    tv_bridge_worker_t *w = (tv_bridge_worker_t *)arg;
-    ctmb_device_caps_t caps;
+    if (h->type == CTMB_MSG_OUTPUT_REPORT) {
+        if (should_pace(host_cfg, h, payload, h->payload_len)) {
+            queue_paced(paced_q, paced_head, paced_count, payload, h->payload_len);
+        } else {
+            (void)hid_write_report(w, payload, h->payload_len);
+        }
+    } else if (h->type == CTMB_MSG_FEATURE_GET) {
+        int ok = 0;
+        if (h->payload_len > 0 && h->payload_len <= MAX_REPORT) {
+            uint8_t feature[MAX_REPORT];
+            memcpy(feature, payload, h->payload_len);
+            pthread_mutex_lock(&w->hid_mutex);
+            int ioctl_rc = ioctl(w->hid_fd, HIDIOCGFEATURE(h->payload_len), feature);
+            pthread_mutex_unlock(&w->hid_mutex);
+            if (ioctl_rc >= 0) {
+                ok = send_msg(w, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
+                              h->request_id, feature, h->payload_len) == 0;
+            }
+        }
+        if (!ok) {
+            (void)send_msg(w, CTMB_MSG_FEATURE_REPORT, 0, h->request_id, NULL, 0);
+        }
+    } else if (h->type == CTMB_MSG_FEATURE_SET) {
+        int ok = 0;
+        if (h->payload_len > 0 && h->payload_len <= MAX_REPORT) {
+            uint8_t feature[MAX_REPORT];
+            memcpy(feature, payload, h->payload_len);
+            pthread_mutex_lock(&w->hid_mutex);
+            ok = ioctl(w->hid_fd, HIDIOCSFEATURE(h->payload_len), feature) >= 0;
+            pthread_mutex_unlock(&w->hid_mutex);
+        }
+        (void)send_msg(w, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0,
+                       h->request_id, NULL, 0);
+    } else if (h->type == CTMB_MSG_HOST_CONFIG && h->payload_len >= sizeof(*host_cfg)) {
+        memcpy(host_cfg, payload, sizeof(*host_cfg));
+        if (host_cfg->bt_pace_us == 0) host_cfg->bt_pace_us = 10667;
+    }
+}
+
+/* Send HELLO and wait (bounded) for HOST_CONFIG over whichever transport is
+ * live. For ENet the service pump must run to flush HELLO and decode the reply;
+ * for TCP recv_msg blocks until the bytes arrive. Mirrors src/main.c. Returns 0
+ * on success. */
+static int worker_handshake(tv_bridge_worker_t *w, const ctmb_device_caps_t *caps,
+                            const uint8_t *report_desc, uint32_t report_desc_len,
+                            ctmb_host_config_t *host_cfg)
+{
+    if (send_hello(w, caps, report_desc, report_desc_len) != 0) {
+        fprintf(stderr, "bridge worker HELLO failed\n");
+        return -1;
+    }
+
+    ctmb_header_t h;
+    uint8_t *payload = NULL;
+    uint64_t start = now_us();
+    for (;;) {
+        if (w->stop) return -1;
+        if (w->transport == TV_TRANSPORT_ENET) {
+            if (enet_client_service(w->enet, 50) < 0) {
+                fprintf(stderr, "bridge worker host config wait: ENet link dropped\n");
+                return -1;
+            }
+        }
+        int got = worker_recv_msg(w, &h, &payload);
+        if (got < 0) {
+            fprintf(stderr, "bridge worker host config receive failed\n");
+            return -1;
+        }
+        if (got == 0) {
+            /* ENet only: nothing yet, bounded wait. */
+            if (now_us() - start >= 5000000ull) {
+                fprintf(stderr, "bridge worker host config timeout\n");
+                return -1;
+            }
+            continue;
+        }
+        if (h.type != CTMB_MSG_HOST_CONFIG || h.payload_len < sizeof(*host_cfg)) {
+            fprintf(stderr, "bridge worker host config unexpected type=%u len=%u\n",
+                    h.type, h.payload_len);
+            free(payload);
+            return -1;
+        }
+        memcpy(host_cfg, payload, sizeof(*host_cfg));
+        free(payload);
+        break;
+    }
+    if (host_cfg->bt_pace_us == 0) host_cfg->bt_pace_us = 10667;
+    return 0;
+}
+
+/* Run one connected session to completion: handshake, start the input thread,
+ * then the output/feature receive loop plus paced HID drain, until the link
+ * drops or w->stop. Returns with the input thread torn down. */
+static void worker_run_session(tv_bridge_worker_t *w, const ctmb_device_caps_t *caps,
+                               const uint8_t *report_desc, uint32_t report_desc_len)
+{
     ctmb_host_config_t host_cfg;
-    uint8_t report_desc[MAX_REPORT_DESCRIPTOR];
-    uint32_t report_desc_len = 0;
     queued_report_t paced_q[PACED_QUEUE_CAP];
     int paced_head = 0;
     int paced_count = 0;
@@ -857,60 +1042,31 @@ static void *worker_main(void *arg)
     memset(&host_cfg, 0, sizeof(host_cfg));
     memset(paced_q, 0, sizeof(paced_q));
 
-    w->hid_fd = open_hid(w, &caps, report_desc, &report_desc_len);
-    if (w->hid_fd < 0) {
-        fprintf(stderr, "bridge worker hid open failed path=%s errno=%d\n", w->cfg.path, errno);
-        w->stop = 1;
-        return NULL;
-    }
-    grab_matching_evdev(w);
-
-    w->sock = connect_tcp(w->cfg.host, w->cfg.port);
-    if (w->sock < 0) {
-        fprintf(stderr, "bridge worker tcp connect failed host=%s port=%d errno=%d\n",
-                w->cfg.host, w->cfg.port, errno);
-        w->stop = 1;
-        return NULL;
+    if (worker_handshake(w, caps, report_desc, report_desc_len, &host_cfg) != 0) {
+        return;
     }
 
-    if (send_hello(w, &caps, report_desc, report_desc_len) != 0) {
-        fprintf(stderr, "bridge worker HELLO failed\n");
-        w->stop = 1;
-        return NULL;
+    /* Drain the wake pipe so a stale wake byte from a previous session does not
+     * immediately stop this session's input thread. */
+    {
+        uint8_t drain[64];
+        while (read(w->wake_pipe[0], drain, sizeof(drain)) > 0) { /* discard */ }
     }
 
-    ctmb_header_t h;
-    uint8_t *payload = NULL;
-    if (recv_msg(w->sock, &h, &payload) != 0 || h.type != CTMB_MSG_HOST_CONFIG ||
-        h.payload_len < sizeof(host_cfg)) {
-        fprintf(stderr, "bridge worker host config failed\n");
-        free(payload);
-        w->stop = 1;
-        return NULL;
-    }
-    memcpy(&host_cfg, payload, sizeof(host_cfg));
-    free(payload);
-    if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
-
-    if (pipe(w->wake_pipe) != 0) {
-        fprintf(stderr, "bridge worker wake pipe failed errno=%d\n", errno);
-        w->stop = 1;
-        return NULL;
-    }
-    (void)fcntl(w->wake_pipe[0], F_SETFL, fcntl(w->wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
-    (void)fcntl(w->wake_pipe[1], F_SETFL, fcntl(w->wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
-
+    w->input_thread_started = 0;
     if (pthread_create(&w->input_thread, NULL, input_thread_main, w) == 0) {
         w->input_thread_started = 1;
     } else {
         fprintf(stderr, "bridge worker input thread failed errno=%d\n", errno);
-        w->stop = 1;
+        return;
     }
 
-    fprintf(stderr, "bridge worker active host=%s port=%d path=%s product=%s\n",
-            w->cfg.host, w->cfg.port, w->cfg.path, caps.product);
+    fprintf(stderr, "bridge worker active host=%s port=%d path=%s product=%s transport=%s\n",
+            w->cfg.host, w->cfg.port, w->cfg.path, caps->product,
+            w->transport == TV_TRANSPORT_ENET ? "ENet/UDP" : "TCP");
 
-    while (!w->stop) {
+    int link_alive = 1;
+    while (!w->stop && link_alive) {
         drain_paced(w, paced_q, &paced_head, &paced_count, &next_paced_us, host_cfg.bt_pace_us);
 
         int timeout_ms = 50;
@@ -920,64 +1076,54 @@ static void *worker_main(void *arg)
             if (timeout_ms > 50) timeout_ms = 50;
         }
 
-        struct pollfd pfd;
-        pfd.fd = w->sock;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-        if (!(pfd.revents & POLLIN)) continue;
-
-        payload = NULL;
-        if (recv_msg(w->sock, &h, &payload) != 0) {
-            free(payload);
-            break;
-        }
-        if (h.type == CTMB_MSG_OUTPUT_REPORT) {
-            if (should_pace(&host_cfg, &h, payload, h.payload_len)) {
-                queue_paced(paced_q, &paced_head, &paced_count, payload, h.payload_len);
+        if (w->transport == TV_TRANSPORT_ENET) {
+            /* Service pumps acks/resends + queued outbound (input reports) and
+             * decodes inbound packets, then we drain everything produced.
+             * Use a tight 1 ms tick (NOT timeout_ms, which is up to 50 ms for
+             * the TCP poll / output pacing): the input thread only QUEUES reports
+             * to the ENet outbox because ENet isn't thread-safe, so a slow tick
+             * batches 500 Hz input into ~50 ms bursts. Output pacing is still
+             * honored via drain_paced() at the top of the loop each tick. */
+            if (enet_client_service(w->enet, 1) < 0) {
+                fprintf(stderr, "bridge worker ENet link lost\n");
+                link_alive = 0;
             } else {
-                (void)hid_write_report(w, payload, h.payload_len);
-            }
-        } else if (h.type == CTMB_MSG_FEATURE_GET) {
-            int ok = 0;
-            if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
-                uint8_t feature[MAX_REPORT];
-                memcpy(feature, payload, h.payload_len);
-                pthread_mutex_lock(&w->hid_mutex);
-                int ioctl_rc = ioctl(w->hid_fd, HIDIOCGFEATURE(h.payload_len), feature);
-                pthread_mutex_unlock(&w->hid_mutex);
-                if (ioctl_rc >= 0) {
-                    ok = send_msg(w, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
-                                  h.request_id, feature, h.payload_len) == 0;
+                ctmb_header_t h;
+                uint8_t *payload = NULL;
+                while (worker_recv_msg(w, &h, &payload) == 1) {
+                    worker_handle_message(w, &host_cfg, paced_q, &paced_head, &paced_count,
+                                          &h, payload);
+                    free(payload);
+                    payload = NULL;
                 }
             }
-            if (!ok) {
-                (void)send_msg(w, CTMB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0);
+        } else {
+            struct pollfd pfd;
+            pfd.fd = w->sock;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                link_alive = 0;
+            } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                link_alive = 0;
+            } else if (pfd.revents & POLLIN) {
+                ctmb_header_t h;
+                uint8_t *payload = NULL;
+                if (worker_recv_msg(w, &h, &payload) != 1) {
+                    free(payload);
+                    link_alive = 0;
+                } else {
+                    worker_handle_message(w, &host_cfg, paced_q, &paced_head, &paced_count,
+                                          &h, payload);
+                    free(payload);
+                }
             }
-        } else if (h.type == CTMB_MSG_FEATURE_SET) {
-            int ok = 0;
-            if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
-                uint8_t feature[MAX_REPORT];
-                memcpy(feature, payload, h.payload_len);
-                pthread_mutex_lock(&w->hid_mutex);
-                ok = ioctl(w->hid_fd, HIDIOCSFEATURE(h.payload_len), feature) >= 0;
-                pthread_mutex_unlock(&w->hid_mutex);
-            }
-            (void)send_msg(w, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0,
-                           h.request_id, NULL, 0);
-        } else if (h.type == CTMB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
-            memcpy(&host_cfg, payload, sizeof(host_cfg));
-            if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
         }
-        free(payload);
     }
 
-    w->stop = 1;
+    /* Tear down this session's input thread. */
     if (w->wake_pipe[1] >= 0) {
         (void)write(w->wake_pipe[1], "x", 1);
     }
@@ -985,6 +1131,59 @@ static void *worker_main(void *arg)
         pthread_join(w->input_thread, NULL);
         w->input_thread_started = 0;
     }
+}
+
+static void *worker_main(void *arg)
+{
+    tv_bridge_worker_t *w = (tv_bridge_worker_t *)arg;
+    ctmb_device_caps_t caps;
+    uint8_t report_desc[MAX_REPORT_DESCRIPTOR];
+    uint32_t report_desc_len = 0;
+
+    w->hid_fd = open_hid(w, &caps, report_desc, &report_desc_len);
+    if (w->hid_fd < 0) {
+        fprintf(stderr, "bridge worker hid open failed path=%s errno=%d\n", w->cfg.path, errno);
+        w->stop = 1;
+        return NULL;
+    }
+
+    /* One wake pipe for the whole worker lifetime: tv_bridge_worker_stop() and
+     * each session teardown write to it to break the input thread's poll(). */
+    if (pipe(w->wake_pipe) != 0) {
+        fprintf(stderr, "bridge worker wake pipe failed errno=%d\n", errno);
+        w->stop = 1;
+        return NULL;
+    }
+    (void)fcntl(w->wake_pipe[0], F_SETFL, fcntl(w->wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(w->wake_pipe[1], F_SETFL, fcntl(w->wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+
+    /* Continuous dual-probe loop: ENet first, then TCP, looping until one
+     * connects; on disconnect release the evdev grabs and resume probing. We
+     * never give up while !w->stop. evdev is (re)grabbed only while a session
+     * is live so the pad drives the webOS UI when the bridge is down. */
+    while (!w->stop) {
+        if (worker_connect_dual_probe(w) != 0) {
+            break; /* stopped before connecting */
+        }
+
+        grab_matching_evdev(w);
+        worker_run_session(w, &caps, report_desc, report_desc_len);
+        release_evdev_grabs(w);
+
+        /* Session ended: drop the transport and (unless stopping) probe again. */
+        if (w->transport == TV_TRANSPORT_ENET) {
+            if (w->enet) enet_client_disconnect(w->enet);
+        } else if (w->sock >= 0) {
+            shutdown(w->sock, SHUT_RDWR);
+            close(w->sock);
+            w->sock = -1;
+        }
+        if (!w->stop) {
+            fprintf(stderr, "bridge worker link lost; evdev released, retrying probe loop\n");
+        }
+    }
+
+    w->stop = 1;
     return NULL;
 }
 
@@ -994,7 +1193,9 @@ int tv_bridge_worker_start(tv_bridge_worker_t **out, const tv_bridge_worker_conf
     tv_bridge_worker_t *w = (tv_bridge_worker_t *)calloc(1, sizeof(*w));
     if (!w) return -1;
     w->cfg = *cfg;
+    w->transport = TV_TRANSPORT_TCP;
     w->sock = -1;
+    w->enet = NULL;
     w->hid_fd = -1;
     w->wake_pipe[0] = -1;
     w->wake_pipe[1] = -1;
@@ -1003,6 +1204,17 @@ int tv_bridge_worker_start(tv_bridge_worker_t **out, const tv_bridge_worker_conf
     pthread_mutex_init(&w->hid_mutex, NULL);
     pthread_mutex_init(&w->settings_mutex, NULL);
     w->settings = cfg->settings;
+
+    /* Bring up ENet once per process, then give this worker its own client. If
+     * either step fails we simply run TCP-only -- the probe loop guards on
+     * w->enet being non-NULL. */
+    pthread_once(&g_enet_once, enet_global_init_once);
+    if (g_enet_ready) {
+        w->enet = enet_client_create();
+        if (!w->enet) {
+            fprintf(stderr, "bridge worker enet client create failed; ENet probe disabled\n");
+        }
+    }
 
     if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
         pthread_mutex_destroy(&w->settings_mutex);
@@ -1037,6 +1249,11 @@ void tv_bridge_worker_stop(tv_bridge_worker_t *w)
     if (w->hid_fd >= 0) close(w->hid_fd);
     if (w->wake_pipe[0] >= 0) close(w->wake_pipe[0]);
     if (w->wake_pipe[1] >= 0) close(w->wake_pipe[1]);
+    /* Worker thread has joined, so no one else touches the ENet client now. */
+    if (w->enet) {
+        enet_client_destroy(w->enet);
+        w->enet = NULL;
+    }
     release_evdev_grabs(w);
     pthread_mutex_destroy(&w->settings_mutex);
     pthread_mutex_destroy(&w->hid_mutex);

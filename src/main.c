@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "ctm_bridge_protocol.h"
+#include "enet_transport.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -146,8 +147,9 @@ typedef struct {
     char message[160];
 } bridge_status_t;
 
+struct transport_s;
 typedef struct {
-    int sock;
+    struct transport_s *transport;
     hid_point_t *hid;
     int wake_fd;
 } input_thread_ctx_t;
@@ -971,6 +973,60 @@ static int recv_msg(int fd, ctmb_header_t *h, uint8_t **payload) {
     return 0;
 }
 
+/* --- Transport abstraction (additive) -----------------------------------
+ *
+ * The session loop and input thread used to talk to a raw TCP fd via
+ * send_msg()/recv_msg()/poll(). To add the ENet/UDP option without touching
+ * the proven TCP path, both now go through transport_t. TRANSPORT_TCP wraps the
+ * unchanged fd helpers; TRANSPORT_ENET wraps the ctm_enet_client_t. The dual-
+ * probe loop in main() decides which one a given session uses.
+ */
+typedef enum {
+    TRANSPORT_TCP = 0,
+    TRANSPORT_ENET = 1
+} transport_kind_t;
+
+typedef struct transport_s {
+    transport_kind_t kind;
+    int fd;                      /* TRANSPORT_TCP */
+    ctm_enet_client_t *enet;     /* TRANSPORT_ENET */
+} transport_t;
+
+/* Thread-safe send of one framed message over whichever transport is active.
+ * Matches send_msg()'s framing exactly. Returns 0 on success, -1 on failure. */
+static int transport_send_msg(transport_t *t, uint16_t type, uint32_t flags,
+                              uint32_t request_id, const void *payload, size_t len) {
+    if (!t) return -1;
+    if (t->kind == TRANSPORT_ENET) {
+        return enet_client_send_msg(t->enet, type, flags, request_id, payload, len);
+    }
+    return send_msg(t->fd, type, flags, request_id, payload, len);
+}
+
+/* Pop one received message. Returns 1 if one was available (and fills *h /
+ * *payload, caller frees *payload), 0 if none, -1 if the link dropped. For TCP
+ * this performs a blocking recv of one whole message after poll() said the
+ * socket was readable; for ENet it pops from the inbox the service pump filled. */
+static int transport_recv_msg(transport_t *t, ctmb_header_t *h, uint8_t **payload) {
+    if (!t) return -1;
+    if (t->kind == TRANSPORT_ENET) {
+        return enet_client_recv_msg(t->enet, h, payload);
+    }
+    *payload = NULL;
+    if (recv_msg(t->fd, h, payload) != 0) {
+        return -1;
+    }
+    return 1;
+}
+
+static int transport_connected(transport_t *t) {
+    if (!t) return 0;
+    if (t->kind == TRANSPORT_ENET) {
+        return enet_client_connected(t->enet);
+    }
+    return t->fd >= 0;
+}
+
 static uint32_t crc32_step(uint32_t crc, const uint8_t *data, size_t len) {
     for (size_t i = 0; i < len; i++) {
         crc ^= data[i];
@@ -1098,7 +1154,7 @@ static void *input_thread_main(void *arg) {
                 if (last_sent_us != 0) {
                     gap_ms = (double)(now - last_sent_us) / 1000.0;
                 }
-                if (send_msg(ctx->sock, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, 0, buf, (size_t)n) != 0) {
+                if (transport_send_msg(ctx->transport, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, 0, buf, (size_t)n) != 0) {
                     log_line("input send failed");
                     g_running = 0;
                     break;
@@ -1169,6 +1225,352 @@ static void drain_paced(hid_point_t *hid, queued_report_t *q, int *head, int *co
         now = now_us();
     }
     if (*count <= 0) *next_us = 0;
+}
+
+/* --- Session driver (transport-agnostic) --------------------------------
+ *
+ * One bridge session: handshake (HELLO -> HOST_CONFIG), then the output/feature
+ * receive loop plus paced HID drain, running until the link drops or g_running
+ * clears. Works identically over TCP and ENet via transport_t. The TCP path is
+ * unchanged from the original inline loop; ENet is the additive alternative.
+ */
+typedef struct {
+    transport_t *t;
+    hid_point_t *hid;
+    ctmb_host_config_t *host_cfg;
+    queued_report_t *paced_q;
+    int *paced_head;
+    int *paced_count;
+    uint64_t *next_paced_us;
+    unsigned long *output_writes;
+    unsigned long *output_fails;
+    unsigned long *feature_gets;
+    unsigned long *feature_fails;
+    unsigned long *paced_drops;
+} session_ctx_t;
+
+/* Process one received bridge message. Mirrors the original inline handling. */
+static void handle_bridge_message(session_ctx_t *s, ctmb_header_t *h, uint8_t *payload) {
+    if (h->type == CTMB_MSG_OUTPUT_REPORT) {
+        if (should_pace(s->host_cfg, h, payload, h->payload_len)) {
+            queue_paced(s->paced_q, s->paced_head, s->paced_count, payload, h->payload_len, s->paced_drops);
+        } else if (hid_write_report(s->hid, payload, h->payload_len) == 0) {
+            (*s->output_writes)++;
+        } else {
+            (*s->output_fails)++;
+            log_line("hid output write failed errno=%d report=0x%02x len=%u",
+                     errno, h->payload_len ? payload[0] : 0, h->payload_len);
+        }
+    } else if (h->type == CTMB_MSG_FEATURE_GET) {
+        (*s->feature_gets)++;
+        int ok = 0;
+        if (h->payload_len > 0 && h->payload_len <= MAX_REPORT) {
+            uint8_t feature[MAX_REPORT];
+            memcpy(feature, payload, h->payload_len);
+            if (ioctl(s->hid->fd, HIDIOCGFEATURE(h->payload_len), feature) >= 0) {
+                ok = 1;
+                if (transport_send_msg(s->t, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK, h->request_id,
+                                       feature, h->payload_len) != 0) {
+                    g_running = 0;
+                }
+            }
+        }
+        if (!ok) {
+            (*s->feature_fails)++;
+            log_line("feature get failed report=0x%02x len=%u errno=%d",
+                     h->payload_len ? payload[0] : 0, h->payload_len, errno);
+            if (transport_send_msg(s->t, CTMB_MSG_FEATURE_REPORT, 0, h->request_id, NULL, 0) != 0) {
+                g_running = 0;
+            }
+        }
+    } else if (h->type == CTMB_MSG_FEATURE_SET) {
+        (*s->feature_gets)++;
+        int ok = 0;
+        if (h->payload_len > 0 && h->payload_len <= MAX_REPORT) {
+            uint8_t feature[MAX_REPORT];
+            memcpy(feature, payload, h->payload_len);
+            if (ioctl(s->hid->fd, HIDIOCSFEATURE(h->payload_len), feature) >= 0) {
+                ok = 1;
+                if (transport_send_msg(s->t, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK, h->request_id,
+                                       NULL, 0) != 0) {
+                    g_running = 0;
+                }
+            }
+        }
+        if (!ok) {
+            (*s->feature_fails)++;
+            log_line("feature set failed report=0x%02x len=%u errno=%d",
+                     h->payload_len ? payload[0] : 0, h->payload_len, errno);
+            if (transport_send_msg(s->t, CTMB_MSG_FEATURE_REPORT, 0, h->request_id, NULL, 0) != 0) {
+                g_running = 0;
+            }
+        }
+    } else if (h->type == CTMB_MSG_HOST_CONFIG && h->payload_len >= sizeof(*s->host_cfg)) {
+        memcpy(s->host_cfg, payload, sizeof(*s->host_cfg));
+    } else {
+        log_line("unexpected message type=%u len=%u", h->type, h->payload_len);
+    }
+}
+
+/* Send HELLO and wait for HOST_CONFIG over either transport. Returns 0 on
+ * success. */
+static int session_handshake(transport_t *t, const hid_point_t *hid, ctmb_host_config_t *host_cfg) {
+    ctmb_device_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.vendor_id = hid->vid;
+    caps.product_id = hid->pid;
+    caps.version = hid->version;
+    caps.bus = hid->bus;
+    caps.input_report_len = 1024;
+    caps.output_report_len = 1024;
+    caps.feature_report_len = 64;
+    caps.flags = hid->is_bluetooth ? 1 : 0;
+    snprintf(caps.path, sizeof(caps.path), "%s", hid->path);
+    snprintf(caps.serial, sizeof(caps.serial), "%s", hid->serial);
+    snprintf(caps.product, sizeof(caps.product), "%s", hid->product);
+    snprintf(caps.manufacturer, sizeof(caps.manufacturer), "hidraw");
+    if (transport_send_msg(t, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, &caps, sizeof(caps)) != 0) {
+        log_line("hello send failed");
+        return -1;
+    }
+
+    /* Wait (bounded) for HOST_CONFIG. For ENet the service pump must run to
+     * deliver it; for TCP recv_msg blocks until the bytes arrive. */
+    ctmb_header_t h;
+    uint8_t *payload = NULL;
+    uint64_t start = now_us();
+    for (;;) {
+        if (!g_running) return -1;
+        if (t->kind == TRANSPORT_ENET) {
+            if (enet_client_service(t->enet, 50) < 0) {
+                log_line("enet host config wait: link dropped");
+                return -1;
+            }
+        }
+        int got = transport_recv_msg(t, &h, &payload);
+        if (got < 0) {
+            log_line("host config receive failed");
+            return -1;
+        }
+        if (got == 0) {
+            if (t->kind == TRANSPORT_TCP) {
+                /* recv_msg only returns 0/-1 for TCP via transport_recv_msg's
+                 * mapping, so got==0 cannot happen there; guard anyway. */
+                return -1;
+            }
+            if (now_us() - start >= 5000000ull) {
+                log_line("host config receive timeout");
+                return -1;
+            }
+            continue;
+        }
+        if (h.type != CTMB_MSG_HOST_CONFIG || h.payload_len < sizeof(*host_cfg)) {
+            log_line("host config unexpected type=%u len=%u", h.type, h.payload_len);
+            free(payload);
+            return -1;
+        }
+        memcpy(host_cfg, payload, sizeof(*host_cfg));
+        free(payload);
+        break;
+    }
+    if (host_cfg->bt_pace_us == 0) host_cfg->bt_pace_us = 10667;
+    log_line("host config pace_us=%u paced_count=%u", host_cfg->bt_pace_us, host_cfg->paced_report_count);
+    return 0;
+}
+
+/* Run one connected session to completion. Starts/stops its own input thread.
+ * Returns when the link drops or g_running clears. Cumulative counters are
+ * carried in via pointers so the periodic summary spans reconnects. */
+static void run_bridge_session(transport_t *t, hid_point_t *hid,
+                               unsigned long *output_writes, unsigned long *output_fails,
+                               unsigned long *feature_gets, unsigned long *feature_fails,
+                               unsigned long *paced_drops,
+                               unsigned long *last_input, unsigned long *last_input_poll,
+                               unsigned long *last_input_read, unsigned long *last_input_dup,
+                               unsigned long *last_input_gap_count, unsigned long *last_output,
+                               double *last_input_gap_sum_ms, uint64_t *last_status_us) {
+    ctmb_host_config_t host_cfg;
+    queued_report_t paced_q[PACED_QUEUE_CAP];
+    int paced_head = 0;
+    int paced_count = 0;
+    uint64_t next_paced_us = 0;
+    int input_wake_pipe[2] = {-1, -1};
+    pthread_t input_thread;
+    int input_thread_started = 0;
+
+    memset(&host_cfg, 0, sizeof(host_cfg));
+
+    status_set_state("connected", "Waiting for host config");
+    if (session_handshake(t, hid, &host_cfg) != 0) {
+        status_set_state("disconnected", "Handshake failed");
+        return;
+    }
+    status_set_state("running", "Bridge active");
+
+    if (pipe(input_wake_pipe) != 0) {
+        log_line("input wake pipe failed errno=%d", errno);
+        status_set_state("disconnected", "Input wake pipe failed");
+        return;
+    }
+    (void)fcntl(input_wake_pipe[0], F_SETFL, fcntl(input_wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(input_wake_pipe[1], F_SETFL, fcntl(input_wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+
+    input_thread_ctx_t input_ctx;
+    input_ctx.transport = t;
+    input_ctx.hid = hid;
+    input_ctx.wake_fd = input_wake_pipe[0];
+    if (pthread_create(&input_thread, NULL, input_thread_main, &input_ctx) == 0) {
+        input_thread_started = 1;
+    } else {
+        log_line("input thread start failed errno=%d", errno);
+        close(input_wake_pipe[0]);
+        close(input_wake_pipe[1]);
+        status_set_state("disconnected", "Input thread start failed");
+        return;
+    }
+
+    session_ctx_t s;
+    s.t = t;
+    s.hid = hid;
+    s.host_cfg = &host_cfg;
+    s.paced_q = paced_q;
+    s.paced_head = &paced_head;
+    s.paced_count = &paced_count;
+    s.next_paced_us = &next_paced_us;
+    s.output_writes = output_writes;
+    s.output_fails = output_fails;
+    s.feature_gets = feature_gets;
+    s.feature_fails = feature_fails;
+    s.paced_drops = paced_drops;
+
+    int link_alive = 1;
+    while (g_running && link_alive) {
+        drain_paced(hid, paced_q, &paced_head, &paced_count, &next_paced_us,
+                    host_cfg.bt_pace_us, output_writes, output_fails);
+
+        int timeout_ms = 50;
+        if (paced_count > 0 && next_paced_us != 0) {
+            uint64_t now = now_us();
+            timeout_ms = next_paced_us <= now ? 0 : (int)((next_paced_us - now) / 1000u);
+            if (timeout_ms > 50) timeout_ms = 50;
+        }
+
+        if (t->kind == TRANSPORT_ENET) {
+            /* Service pumps acks/resends and decodes inbound packets, then we
+             * drain every message it produced this tick. */
+            if (enet_client_service(t->enet, (unsigned int)timeout_ms) < 0) {
+                status_set_state("disconnected", "ENet link lost");
+                log_line("enet link lost");
+                link_alive = 0;
+            } else {
+                ctmb_header_t h;
+                uint8_t *payload = NULL;
+                while (transport_recv_msg(t, &h, &payload) == 1) {
+                    handle_bridge_message(&s, &h, payload);
+                    free(payload);
+                    payload = NULL;
+                }
+            }
+        } else {
+            struct pollfd pfd;
+            pfd.fd = t->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                log_line("poll failed errno=%d", errno);
+                link_alive = 0;
+            } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                log_line("tcp poll issue revents=0x%x", pfd.revents);
+                status_set_state("disconnected", "TCP link lost");
+                link_alive = 0;
+            } else if (pfd.revents & POLLIN) {
+                ctmb_header_t h;
+                uint8_t *payload = NULL;
+                int got = transport_recv_msg(t, &h, &payload);
+                if (got != 1) {
+                    status_set_state("disconnected", "TCP receive failed");
+                    log_line("tcp receive failed");
+                    free(payload);
+                    link_alive = 0;
+                } else {
+                    handle_bridge_message(&s, &h, payload);
+                    free(payload);
+                }
+            }
+        }
+
+        uint64_t now = now_us();
+        if (now - *last_status_us >= 5000000ull) {
+            double window_s = (double)(now - *last_status_us) / 1000000.0;
+            if (window_s <= 0.0) window_s = 0.001;
+            unsigned long input_now = 0, input_poll_now = 0, input_read_now = 0, input_dup_now = 0;
+            unsigned long input_gap_count_now = 0;
+            double input_gap_sum_now = 0.0;
+            status_get_input_totals(&input_now,
+                                    &input_poll_now,
+                                    &input_read_now,
+                                    &input_dup_now,
+                                    &input_gap_count_now,
+                                    &input_gap_sum_now);
+            unsigned long input_delta = input_now - *last_input;
+            unsigned long input_poll_delta = input_poll_now - *last_input_poll;
+            unsigned long input_read_delta = input_read_now - *last_input_read;
+            unsigned long input_dup_delta = input_dup_now - *last_input_dup;
+            unsigned long input_gap_count_delta = input_gap_count_now - *last_input_gap_count;
+            double input_gap_sum_delta = input_gap_sum_now - *last_input_gap_sum_ms;
+            unsigned long output_delta = *output_writes - *last_output;
+            double input_hz = (double)input_delta / window_s;
+            double input_poll_hz = (double)input_poll_delta / window_s;
+            double input_read_hz = (double)input_read_delta / window_s;
+            double input_dup_hz = (double)input_dup_delta / window_s;
+            double input_gap_avg_ms = input_gap_count_delta > 0 ?
+                input_gap_sum_delta / (double)input_gap_count_delta : 0.0;
+            double input_gap_max_ms = status_take_input_gap_window_max();
+            double output_hz = (double)output_delta / window_s;
+            log_line("summary window_s=%.3f input_hz=%.3f output_hz=%.3f paced_depth=%d feature_gets=%lu feature_fails=%lu output_fails=%lu paced_drops=%lu",
+                     window_s,
+                     input_hz,
+                     output_hz,
+                     paced_count,
+                     *feature_gets,
+                     *feature_fails,
+                     *output_fails,
+                     *paced_drops);
+            status_set_counters(*output_writes,
+                                (unsigned long)(input_hz + 0.5),
+                                (unsigned long)(output_hz + 0.5),
+                                paced_count,
+                                *feature_gets,
+                                *feature_fails,
+                                *output_fails,
+                                *paced_drops);
+            status_set_input_profile(input_poll_hz,
+                                     input_read_hz,
+                                     input_hz,
+                                     input_dup_hz,
+                                     input_gap_avg_ms,
+                                     input_gap_max_ms);
+            *last_input = input_now;
+            *last_input_poll = input_poll_now;
+            *last_input_read = input_read_now;
+            *last_input_dup = input_dup_now;
+            *last_input_gap_count = input_gap_count_now;
+            *last_input_gap_sum_ms = input_gap_sum_now;
+            *last_output = *output_writes;
+            *last_status_us = now;
+        }
+    }
+
+    /* Tear down the input thread for this session. */
+    if (input_wake_pipe[1] >= 0) {
+        uint8_t wake = 1;
+        (void)write(input_wake_pipe[1], &wake, sizeof(wake));
+    }
+    if (input_thread_started) pthread_join(input_thread, NULL);
+    if (input_wake_pipe[0] >= 0) close(input_wake_pipe[0]);
+    if (input_wake_pipe[1] >= 0) close(input_wake_pipe[1]);
 }
 
 static void redirect_stderr(void) {
@@ -1374,11 +1776,6 @@ static void *ui_thread_main(void *arg) {
 int main(int argc, char **argv) {
     app_config_t cfg;
     hid_point_t hid;
-    ctmb_host_config_t host_cfg;
-    queued_report_t paced_q[PACED_QUEUE_CAP];
-    int paced_head = 0;
-    int paced_count = 0;
-    uint64_t next_paced_us = 0;
     uint64_t last_status_us = now_us();
     unsigned long output_writes = 0, output_fails = 0;
     unsigned long feature_gets = 0, feature_fails = 0, paced_drops = 0;
@@ -1386,17 +1783,15 @@ int main(int argc, char **argv) {
     unsigned long last_input_gap_count = 0, last_output = 0;
     double last_input_gap_sum_ms = 0.0;
     pthread_t ui_thread;
-    pthread_t input_thread;
     pthread_t stop_sniff_thread;
     stop_sniff_thread_ctx_t stop_sniff_ctx;
     int ui_thread_started = 0;
-    int input_thread_started = 0;
     int stop_sniff_thread_started = 0;
-    int input_wake_pipe[2] = {-1, -1};
+    ctm_enet_client_t *enet_client = NULL;
+    int enet_global_ready = 0;
 
     memset(&cfg, 0, sizeof(cfg));
     memset(&hid, 0, sizeof(hid));
-    memset(&host_cfg, 0, sizeof(host_cfg));
     memset(&stop_sniff_ctx, 0, sizeof(stop_sniff_ctx));
     memset(&g_status, 0, sizeof(g_status));
     hid.fd = -1;
@@ -1424,70 +1819,12 @@ int main(int argc, char **argv) {
         if (ui_thread_started) pthread_join(ui_thread, NULL);
         return 2;
     }
-    grab_device_evdev(hid.vid, hid.pid);
     status_set_hid(&hid);
     log_line("hid opened path=%s vid=0x%04x pid=0x%04x product=%s serial=%s",
              hid.path, hid.vid, hid.pid, hid.product, hid.serial);
 
-    status_set_state("connecting", "Connecting to Windows bridge");
-    int sock = connect_tcp(cfg.host, cfg.port);
-    if (sock < 0) {
-        status_set_state("error", "TCP connect failed");
-        log_line("tcp connect failed host=%s port=%d errno=%d", cfg.host, cfg.port, errno);
-        close(hid.fd);
-        release_evdev_grabs();
-        g_running = 0;
-        if (ui_thread_started) pthread_join(ui_thread, NULL);
-        return 3;
-    }
-    status_set_tcp(1);
-    status_set_state("connected", "Waiting for host config");
-
-    ctmb_device_caps_t caps;
-    memset(&caps, 0, sizeof(caps));
-    caps.vendor_id = hid.vid;
-    caps.product_id = hid.pid;
-    caps.version = hid.version;
-    caps.bus = hid.bus;
-    caps.input_report_len = 1024;
-    caps.output_report_len = 1024;
-    caps.feature_report_len = 64;
-    caps.flags = hid.is_bluetooth ? 1 : 0;
-    snprintf(caps.path, sizeof(caps.path), "%s", hid.path);
-    snprintf(caps.serial, sizeof(caps.serial), "%s", hid.serial);
-    snprintf(caps.product, sizeof(caps.product), "%s", hid.product);
-    snprintf(caps.manufacturer, sizeof(caps.manufacturer), "hidraw");
-    if (send_msg(sock, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, &caps, sizeof(caps)) != 0) {
-        status_set_state("error", "HELLO send failed");
-        log_line("hello send failed");
-        close(sock);
-        close(hid.fd);
-        release_evdev_grabs();
-        g_running = 0;
-        if (ui_thread_started) pthread_join(ui_thread, NULL);
-        return 3;
-    }
-
-    ctmb_header_t h;
-    uint8_t *payload = NULL;
-    if (recv_msg(sock, &h, &payload) != 0 || h.type != CTMB_MSG_HOST_CONFIG ||
-        h.payload_len < sizeof(host_cfg)) {
-        status_set_state("error", "Host config receive failed");
-        log_line("host config receive failed");
-        free(payload);
-        close(sock);
-        close(hid.fd);
-        release_evdev_grabs();
-        g_running = 0;
-        if (ui_thread_started) pthread_join(ui_thread, NULL);
-        return 3;
-    }
-    memcpy(&host_cfg, payload, sizeof(host_cfg));
-    free(payload);
-    if (host_cfg.bt_pace_us == 0) host_cfg.bt_pace_us = 10667;
-    log_line("host config pace_us=%u paced_count=%u", host_cfg.bt_pace_us, host_cfg.paced_report_count);
-    status_set_state("running", "Bridge active");
-
+    /* Periodic stopSniff persists across reconnects; it is keyed to the BT
+     * address, not the bridge link. */
     const char *sniff_addr = valid_bt_address(cfg.bt_address) ? cfg.bt_address : hid.serial;
     if (valid_bt_address(sniff_addr)) {
         snprintf(stop_sniff_ctx.address, sizeof(stop_sniff_ctx.address), "%s", sniff_addr);
@@ -1499,204 +1836,102 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (pipe(input_wake_pipe) != 0) {
-        status_set_state("error", "Input wake pipe failed");
-        log_line("input wake pipe failed errno=%d", errno);
-        close(sock);
-        close(hid.fd);
-        release_evdev_grabs();
-        g_running = 0;
-        if (ui_thread_started) pthread_join(ui_thread, NULL);
-        return 3;
-    }
-    (void)fcntl(input_wake_pipe[0], F_SETFL, fcntl(input_wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
-    (void)fcntl(input_wake_pipe[1], F_SETFL, fcntl(input_wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
-
-    input_thread_ctx_t input_ctx;
-    input_ctx.sock = sock;
-    input_ctx.hid = &hid;
-    input_ctx.wake_fd = input_wake_pipe[0];
-    if (pthread_create(&input_thread, NULL, input_thread_main, &input_ctx) == 0) {
-        input_thread_started = 1;
+    /* ENet is process-global; init once. If it fails we still run TCP-only. */
+    if (enet_client_global_init() == 0) {
+        enet_global_ready = 1;
+        enet_client = enet_client_create();
+        if (!enet_client) {
+            log_line("enet client create failed; ENet probe disabled");
+        }
     } else {
-        status_set_state("error", "Input thread start failed");
-        log_line("input thread start failed errno=%d", errno);
-        g_running = 0;
+        log_line("enet_initialize failed; ENet probe disabled, TCP only");
     }
 
+    /* Continuous dual-probe loop: try ENet (UDP host:port) first with a short
+     * timeout, then TCP, looping forever until one connects. On disconnect we
+     * release evdev grabs + show an explicit unplugged state, then resume the
+     * loop. We never give up while g_running. evdev is (re)grabbed only while a
+     * session is actually live so the pad drives the webOS UI when the bridge
+     * is down. */
     while (g_running) {
-        drain_paced(&hid, paced_q, &paced_head, &paced_count, &next_paced_us,
-                    host_cfg.bt_pace_us, &output_writes, &output_fails);
+        transport_t transport;
+        memset(&transport, 0, sizeof(transport));
+        int connected = 0;
 
-        int timeout_ms = 50;
-        if (paced_count > 0 && next_paced_us != 0) {
-            uint64_t now = now_us();
-            timeout_ms = next_paced_us <= now ? 0 : (int)((next_paced_us - now) / 1000u);
-            if (timeout_ms > 50) timeout_ms = 50;
-        }
+        status_set_state("connecting", "Probing ENet then TCP");
 
-        struct pollfd pfd;
-        pfd.fd = sock;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            log_line("poll failed errno=%d", errno);
-            break;
-        }
-
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            log_line("tcp poll issue revents=0x%x", pfd.revents);
-            break;
-        }
-
-        if (pfd.revents & POLLIN) {
-            payload = NULL;
-            if (recv_msg(sock, &h, &payload) != 0) {
-                status_set_state("disconnected", "TCP receive failed");
-                log_line("tcp receive failed");
-                free(payload);
-                break;
+        /* 1) ENet first, brief timeout. */
+        if (enet_client) {
+            if (enet_client_connect(enet_client, cfg.host, cfg.port, 400) == 0) {
+                transport.kind = TRANSPORT_ENET;
+                transport.enet = enet_client;
+                transport.fd = -1;
+                connected = 1;
+                status_set_tcp(1);
+                log_line("connected via ENet/UDP host=%s port=%d", cfg.host, cfg.port);
             }
-            if (h.type == CTMB_MSG_OUTPUT_REPORT) {
-                if (should_pace(&host_cfg, &h, payload, h.payload_len)) {
-                    queue_paced(paced_q, &paced_head, &paced_count, payload, h.payload_len, &paced_drops);
-                } else if (hid_write_report(&hid, payload, h.payload_len) == 0) {
-                    output_writes++;
-                } else {
-                    output_fails++;
-                    log_line("hid output write failed errno=%d report=0x%02x len=%u",
-                             errno, h.payload_len ? payload[0] : 0, h.payload_len);
-                }
-            } else if (h.type == CTMB_MSG_FEATURE_GET) {
-                feature_gets++;
-                int ok = 0;
-                if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
-                    uint8_t feature[MAX_REPORT];
-                    memcpy(feature, payload, h.payload_len);
-                    if (ioctl(hid.fd, HIDIOCGFEATURE(h.payload_len), feature) >= 0) {
-                        ok = 1;
-                        if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK, h.request_id,
-                                     feature, h.payload_len) != 0) {
-                            g_running = 0;
-                        }
-                    }
-                }
-                if (!ok) {
-                    feature_fails++;
-                    log_line("feature get failed report=0x%02x len=%u errno=%d",
-                             h.payload_len ? payload[0] : 0, h.payload_len, errno);
-                    if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
-                        g_running = 0;
-                    }
-                }
-            } else if (h.type == CTMB_MSG_FEATURE_SET) {
-                feature_gets++;
-                int ok = 0;
-                if (h.payload_len > 0 && h.payload_len <= MAX_REPORT) {
-                    uint8_t feature[MAX_REPORT];
-                    memcpy(feature, payload, h.payload_len);
-                    if (ioctl(hid.fd, HIDIOCSFEATURE(h.payload_len), feature) >= 0) {
-                        ok = 1;
-                        if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK, h.request_id,
-                                     NULL, 0) != 0) {
-                            g_running = 0;
-                        }
-                    }
-                }
-                if (!ok) {
-                    feature_fails++;
-                    log_line("feature set failed report=0x%02x len=%u errno=%d",
-                             h.payload_len ? payload[0] : 0, h.payload_len, errno);
-                    if (send_msg(sock, CTMB_MSG_FEATURE_REPORT, 0, h.request_id, NULL, 0) != 0) {
-                        g_running = 0;
-                    }
-                }
-            } else if (h.type == CTMB_MSG_HOST_CONFIG && h.payload_len >= sizeof(host_cfg)) {
-                memcpy(&host_cfg, payload, sizeof(host_cfg));
-            } else {
-                log_line("unexpected message type=%u len=%u", h.type, h.payload_len);
-            }
-            free(payload);
         }
 
-        uint64_t now = now_us();
-        if (now - last_status_us >= 5000000ull) {
-            double window_s = (double)(now - last_status_us) / 1000000.0;
-            if (window_s <= 0.0) window_s = 0.001;
-            unsigned long input_now = 0, input_poll_now = 0, input_read_now = 0, input_dup_now = 0;
-            unsigned long input_gap_count_now = 0;
-            double input_gap_sum_now = 0.0;
-            status_get_input_totals(&input_now,
-                                    &input_poll_now,
-                                    &input_read_now,
-                                    &input_dup_now,
-                                    &input_gap_count_now,
-                                    &input_gap_sum_now);
-            unsigned long input_delta = input_now - last_input;
-            unsigned long input_poll_delta = input_poll_now - last_input_poll;
-            unsigned long input_read_delta = input_read_now - last_input_read;
-            unsigned long input_dup_delta = input_dup_now - last_input_dup;
-            unsigned long input_gap_count_delta = input_gap_count_now - last_input_gap_count;
-            double input_gap_sum_delta = input_gap_sum_now - last_input_gap_sum_ms;
-            unsigned long output_delta = output_writes - last_output;
-            double input_hz = (double)input_delta / window_s;
-            double input_poll_hz = (double)input_poll_delta / window_s;
-            double input_read_hz = (double)input_read_delta / window_s;
-            double input_dup_hz = (double)input_dup_delta / window_s;
-            double input_gap_avg_ms = input_gap_count_delta > 0 ?
-                input_gap_sum_delta / (double)input_gap_count_delta : 0.0;
-            double input_gap_max_ms = status_take_input_gap_window_max();
-            double output_hz = (double)output_delta / window_s;
-            log_line("summary window_s=%.3f input_hz=%.3f output_hz=%.3f paced_depth=%d feature_gets=%lu feature_fails=%lu output_fails=%lu paced_drops=%lu",
-                     window_s,
-                     input_hz,
-                     output_hz,
-                     paced_count,
-                     feature_gets,
-                     feature_fails,
-                     output_fails,
-                     paced_drops);
-            status_set_counters(output_writes,
-                                (unsigned long)(input_hz + 0.5),
-                                (unsigned long)(output_hz + 0.5),
-                                paced_count,
-                                feature_gets,
-                                feature_fails,
-                                output_fails,
-                                paced_drops);
-            status_set_input_profile(input_poll_hz,
-                                     input_read_hz,
-                                     input_hz,
-                                     input_dup_hz,
-                                     input_gap_avg_ms,
-                                     input_gap_max_ms);
-            last_input = input_now;
-            last_input_poll = input_poll_now;
-            last_input_read = input_read_now;
-            last_input_dup = input_dup_now;
-            last_input_gap_count = input_gap_count_now;
-            last_input_gap_sum_ms = input_gap_sum_now;
-            last_output = output_writes;
-            last_status_us = now;
+        /* 2) Fall back to TCP. */
+        if (!connected) {
+            int sock = connect_tcp(cfg.host, cfg.port);
+            if (sock >= 0) {
+                transport.kind = TRANSPORT_TCP;
+                transport.fd = sock;
+                transport.enet = NULL;
+                connected = 1;
+                status_set_tcp(1);
+                log_line("connected via TCP host=%s port=%d", cfg.host, cfg.port);
+            }
+        }
+
+        if (!connected) {
+            /* Neither transport answered; back off briefly and probe again. */
+            status_set_tcp(0);
+            status_set_state("connecting", "Waiting for Windows bridge");
+            for (int slept = 0; slept < 500 && g_running; slept += 50) {
+                usleep(50000);
+            }
+            continue;
+        }
+
+        /* Link is up: grab the controller's evdev nodes so it drives the host,
+         * not the webOS UI, then run the session until the link drops. */
+        grab_device_evdev(hid.vid, hid.pid);
+        run_bridge_session(&transport, &hid,
+                           &output_writes, &output_fails, &feature_gets, &feature_fails, &paced_drops,
+                           &last_input, &last_input_poll, &last_input_read, &last_input_dup,
+                           &last_input_gap_count, &last_output,
+                           &last_input_gap_sum_ms, &last_status_us);
+
+        /* Session ended: explicit plug-out. Release the evdev grabs (pad goes
+         * back to the webOS UI) and surface the disconnected state. */
+        release_evdev_grabs();
+        status_set_tcp(0);
+        if (transport.kind == TRANSPORT_ENET) {
+            enet_client_disconnect(enet_client);
+        } else if (transport.fd >= 0) {
+            shutdown(transport.fd, SHUT_RDWR);
+            close(transport.fd);
+        }
+        if (g_running) {
+            status_set_state("disconnected", "Link lost; controller unplugged, reconnecting");
+            log_line("bridge link lost; evdev released, retrying probe loop");
         }
     }
 
     status_set_state("stopping", "Closing bridge session");
     g_running = 0;
     if (stop_sniff_thread_started) pthread_join(stop_sniff_thread, NULL);
-    shutdown(sock, SHUT_RDWR);
-    if (input_wake_pipe[1] >= 0) {
-        uint8_t wake = 1;
-        (void)write(input_wake_pipe[1], &wake, sizeof(wake));
-    }
-    if (input_thread_started) pthread_join(input_thread, NULL);
-    if (input_wake_pipe[0] >= 0) close(input_wake_pipe[0]);
-    if (input_wake_pipe[1] >= 0) close(input_wake_pipe[1]);
-    close(sock);
-    close(hid.fd);
     release_evdev_grabs();
+    if (enet_client) {
+        enet_client_destroy(enet_client);
+        enet_client = NULL;
+    }
+    if (enet_global_ready) {
+        enet_client_global_deinit();
+    }
+    close(hid.fd);
     status_set_tcp(0);
     status_set_hid(NULL);
     unsigned long final_input = 0;
