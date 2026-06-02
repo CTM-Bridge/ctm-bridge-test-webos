@@ -143,6 +143,43 @@ static void expand_button_cb(lv_event_t *event)
     update_details();
 }
 
+/* Plug/unplug ONE chosen hidraw interface (sub-row button). Lets you pick
+ * exactly which interface of a composite device to bridge — e.g. find the
+ * Steam Controller's gamepad interface when the first-hidraw default lands on
+ * its keyboard/mouse interface. user_data encodes logical*1000 + child. */
+static void sub_plug_button_cb(lv_event_t *event)
+{
+    int enc = (int)(intptr_t)lv_event_get_user_data(event);
+    int li = enc / 1000;
+    int ci = enc % 1000;
+    if (li < 0 || li >= g_devices.count) {
+        return;
+    }
+    logical_device_t *item = &g_devices.items[li];
+    if (ci < 0 || ci >= item->device_count) {
+        return;
+    }
+    int scan_index = item->device_indices[ci];
+    if (scan_index < 0 || scan_index >= g_scan.count) {
+        return;
+    }
+
+    char nkey[96];
+    node_session_key(item, scan_index, nkey, sizeof(nkey));
+    if (session_index_for_key(nkey) >= 0) {
+        stop_session(nkey);
+        log_append("node plug out: %s", g_scan.devices[scan_index].hidraw);
+    } else if (!plug_in_node(item, scan_index)) {
+        update_details();
+        return;
+    }
+
+    g_selected_index = li;
+    snprintf(g_selected_key, sizeof(g_selected_key), "%s", item->key);
+    render_device_list();
+    update_details();
+}
+
 static void render_device_list(void)
 {
     lv_obj_clean(g_device_list);
@@ -242,8 +279,28 @@ static void render_device_list(void)
                          child + 1,
                          dev->hidraw[0] ? dev->hidraw : dev->node,
                          dev->name[0] ? dev->name : "HID interface");
-                make_label(subrow, line, 14, 10, row_w - 58,
+                make_label(subrow, line, 14, 10, row_w - 148,
                            &lv_font_montserrat_14, lv_color_hex(0xb6c5cf));
+
+                /* Per-interface Plug button: bridge exactly this hidraw. Plug
+                 * state = whether a session exists for this node's key. */
+                char nkey[96];
+                node_session_key(item, scan_index, nkey, sizeof(nkey));
+                bool node_plugged = session_index_for_key(nkey) >= 0;
+                lv_obj_t *sub_btn = lv_btn_create(subrow);
+                lv_obj_set_size(sub_btn, 96, 28);
+                lv_obj_align(sub_btn, LV_ALIGN_RIGHT_MID, -6, 0);
+                lv_obj_set_style_radius(sub_btn, 6, 0);
+                lv_obj_set_style_bg_color(sub_btn, node_plugged ? lv_color_hex(0x7f1d1d) : lv_color_hex(0x0f766e), 0);
+                lv_obj_set_style_bg_color(sub_btn, node_plugged ? lv_color_hex(0x991b1b) : lv_color_hex(0x0d9488), LV_STATE_PRESSED);
+                lv_obj_add_event_cb(sub_btn, sub_plug_button_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(i * 1000 + child));
+                if (lv_group_get_default()) {
+                    lv_group_add_obj(lv_group_get_default(), sub_btn);
+                }
+                lv_obj_t *sub_btn_label = lv_label_create(sub_btn);
+                lv_label_set_text(sub_btn_label, node_plugged ? "Plug out" : "Plug in");
+                lv_obj_set_style_text_font(sub_btn_label, &lv_font_montserrat_14, 0);
+                lv_obj_center(sub_btn_label);
                 y += child_h + 4;
             }
             y += gap;
@@ -695,6 +752,19 @@ static void status_timer_cb(lv_timer_t *timer)
     }
     const logical_device_t *item = &g_devices.items[g_selected_index];
     int si = session_index_for_key(item->key);
+    if (si < 0) {
+        /* Fall back to a per-interface (node) session for this device, so the
+         * status strip reflects a hidraw plugged via a sub-row button — its
+         * input Hz tells you whether that interface carries gamepad data. */
+        size_t klen = strlen(item->key);
+        for (int i = 0; i < g_session_count; ++i) {
+            if (strncmp(g_sessions[i].key, item->key, klen) == 0 &&
+                g_sessions[i].key[klen] == '#') {
+                si = i;
+                break;
+            }
+        }
+    }
     ctm_controller_t *ctrl = (si >= 0) ? g_sessions[si].controller : NULL;
     if (!ctrl) {
         lv_label_set_text(g_detail_status_label, LV_SYMBOL_STOP "  not bridging");

@@ -229,6 +229,8 @@ void stop_session(const char *key);
 void release_local_sessions_on_exit(void);
 const char *bridge_kind_for_item(const logical_device_t *item);
 bool plug_in_item(logical_device_t *item);
+bool plug_in_node(logical_device_t *item, int scan_index);   /* bridge ONE chosen hidraw */
+void node_session_key(const logical_device_t *item, int scan_index, char *out, size_t out_len);
 
 /* ---- per-controller detail windows (ui_window_*.c) ---- */
 const char *audio_mode_name(tv_bridge_audio_mode_t mode);

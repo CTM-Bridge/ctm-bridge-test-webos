@@ -369,9 +369,25 @@ const char *bridge_kind_for_item(const logical_device_t *item)
     return "hid";
 }
 
-bool plug_in_item(logical_device_t *item)
+/* Session key for ONE specific hidraw node of a logical device, so each
+ * interface can be plugged/unplugged independently. When: per-node plug + its
+ * button state. */
+void node_session_key(const logical_device_t *item, int scan_index, char *out, size_t out_len)
 {
-    if (!item) {
+    const char *tag = "node";
+    if (scan_index >= 0 && scan_index < g_scan.count && g_scan.devices[scan_index].hidraw[0]) {
+        tag = g_scan.devices[scan_index].hidraw;
+    }
+    snprintf(out, out_len, "%s#%s", item ? item->key : "", tag);
+}
+
+/* Core plug: start the host bridge, build a controller from one chosen scan
+ * node, plug it in, and register the session under session_key. Shared by the
+ * whole-device plug (plug_in_item) and the per-interface plug (plug_in_node).
+ * When: any Plug button. */
+static bool plug_in_scan_index(logical_device_t *item, int scan_index, const char *session_key)
+{
+    if (!item || scan_index < 0 || scan_index >= g_scan.count) {
         return false;
     }
     if (!g_agent_online && !discover_agent_once()) {
@@ -379,14 +395,8 @@ bool plug_in_item(logical_device_t *item)
         return false;
     }
 
-    char response[512];
-
-    int scan_index = first_scan_index_for_item(item);
-    if (scan_index < 0) {
-        log_append("no hidraw node for %s", item->name);
-        return false;
-    }
     const device_info_t *dev = &g_scan.devices[scan_index];
+    char response[512];
     int port = next_bridge_port();
     char cmd[256];
     char busid[32];
@@ -427,9 +437,37 @@ bool plug_in_item(logical_device_t *item)
         (void)send_agent_command(cmd, response, sizeof(response));
         return false;
     }
-    add_session(item->key, busid, controller, port);
-    log_append("controller started kind=%s busid=%s host=%s port=%d",
-               kind, busid, g_agent_host, port);
+    add_session(session_key, busid, controller, port);
+    log_append("controller started kind=%s node=%s busid=%s host=%s port=%d",
+               kind, dev->node, busid, g_agent_host, port);
     return true;
+}
+
+/* Plug the whole device using its first hidraw node (the default). When: the
+ * logical row's Plug button. */
+bool plug_in_item(logical_device_t *item)
+{
+    if (!item) {
+        return false;
+    }
+    int scan_index = first_scan_index_for_item(item);
+    if (scan_index < 0) {
+        log_append("no hidraw node for %s", item->name);
+        return false;
+    }
+    return plug_in_scan_index(item, scan_index, item->key);
+}
+
+/* Plug ONE chosen hidraw interface (keyed per node, independent of the whole-
+ * device plug). When: a sub-row Plug button — pick exactly which interface of a
+ * composite device to bridge. */
+bool plug_in_node(logical_device_t *item, int scan_index)
+{
+    if (!item || scan_index < 0 || scan_index >= g_scan.count) {
+        return false;
+    }
+    char key[96];
+    node_session_key(item, scan_index, key, sizeof(key));
+    return plug_in_scan_index(item, scan_index, key);
 }
 
