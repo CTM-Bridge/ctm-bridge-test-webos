@@ -169,6 +169,7 @@ extern bool g_pointer_down;
 
 /* ---- ui_common.c: log + generic string/file helpers ---- */
 void log_append(const char *fmt, ...);
+void ctm_ui_log_flush(void);   /* UI-thread: push buffered log to the console */
 int count_dir_entries(const char *path);
 int read_text_file(const char *path, char *out, size_t out_len);
 void join_path(char *out, size_t out_len, const char *a, const char *b);

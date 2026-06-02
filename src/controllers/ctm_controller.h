@@ -75,6 +75,11 @@ void ctm_controller_set_settings(ctm_controller_t *c, const tv_bridge_worker_set
 void ctm_controller_get_settings(ctm_controller_t *c, tv_bridge_worker_settings_t *out);
 void ctm_controller_destroy(ctm_controller_t *c);
 
+/* Register a sink for controller log lines (e.g. the app's on-screen console).
+ * NULL = file + stderr only. The sink must be thread-safe — controllers log
+ * from their own threads. When: app startup. */
+void ctm_controller_set_log_sink(void (*sink)(const char *line));
+
 /* Append the Sony BT HID output-report CRC32 (seed 0xa2) to the trailing 4
  * bytes. When: a DS patch_output hook after rewriting a report. Defined in
  * controller_common.c so DS4 + DS5 share it. */

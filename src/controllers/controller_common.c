@@ -103,18 +103,35 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
-/* Per-controller log: writes to its MAC-named file (if open) and stderr. */
+/* Optional UI log sink, set by the app, so controller events also appear in the
+ * on-screen console. NULL => file + stderr only. */
+static void (*g_log_sink)(const char *line);
+
+void ctm_controller_set_log_sink(void (*sink)(const char *line))
+{
+    g_log_sink = sink;
+}
+
+/* Per-controller log: writes to its MAC-named file (if open), stderr, and the
+ * UI sink (if set), each line prefixed with the controller kind. When:
+ * throughout a controller's lifetime (any of its threads). */
 static void ctl_log(ctm_controller_t *c, const char *fmt, ...)
 {
-    char line[512];
+    char body[512];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
+    vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "[%s] %s\n", c->ops ? c->ops->kind : "ctl", line);
+    const char *kind = c->ops ? c->ops->kind : "ctl";
+    fprintf(stderr, "[%s] %s\n", kind, body);
     if (c->log) {
-        fprintf(c->log, "%s\n", line);
+        fprintf(c->log, "%s\n", body);
         fflush(c->log);
+    }
+    if (g_log_sink) {
+        char line[600];
+        snprintf(line, sizeof(line), "%s: %s", kind, body);
+        g_log_sink(line);
     }
 }
 

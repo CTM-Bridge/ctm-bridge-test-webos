@@ -66,6 +66,13 @@ bool g_key_pending;
 int g_pointer_x;
 int g_pointer_y;
 bool g_pointer_down;
+static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool g_log_dirty;
+
+/* Append a timestamped line to the in-memory log buffer + stderr. Thread-safe
+ * (buffer guarded by g_log_mutex, touches NO LVGL) so controller threads can
+ * log through the sink. The on-screen console is refreshed separately by
+ * ctm_ui_log_flush() on the UI thread. When: app + controller events. */
 void log_append(const char *fmt, ...)
 {
     char body[512];
@@ -89,6 +96,7 @@ void log_append(const char *fmt, ...)
         line[written] = '\0';
     }
 
+    pthread_mutex_lock(&g_log_mutex);
     if (g_log_used + (size_t)written + 1 >= sizeof(g_log)) {
         size_t keep = sizeof(g_log) / 2;
         if (g_log_used < keep) {
@@ -98,18 +106,28 @@ void log_append(const char *fmt, ...)
         g_log_used = keep;
         g_log[g_log_used] = '\0';
     }
-
     memcpy(g_log + g_log_used, line, (size_t)written);
     g_log_used += (size_t)written;
     g_log[g_log_used] = '\0';
+    g_log_dirty = true;
+    pthread_mutex_unlock(&g_log_mutex);
 
     fputs(line, stderr);
     fflush(stderr);
+}
 
-    if (g_log_area) {
+/* Flush the buffered log into the on-screen console. UI thread only (touches
+ * LVGL); the mutex is held across the update so a concurrent log_append() on a
+ * controller thread can't mutate g_log mid-render. When: a ~250 ms UI timer. */
+void ctm_ui_log_flush(void)
+{
+    pthread_mutex_lock(&g_log_mutex);
+    if (g_log_dirty && g_log_area) {
         lv_textarea_set_text(g_log_area, g_log);
         lv_textarea_set_cursor_pos(g_log_area, LV_TEXTAREA_CURSOR_LAST);
+        g_log_dirty = false;
     }
+    pthread_mutex_unlock(&g_log_mutex);
 }
 
 int count_dir_entries(const char *path)

@@ -271,11 +271,42 @@ static void refresh_devices(void)
              g_devices.count,
              g_devices.count == 1 ? "" : "s",
              g_agent_online ? g_agent_host : "not found");
-    lv_label_set_text(g_status_label, status);
+    lv_label_set_text(g_status_label, status);   /* cheap; refresh every tick */
 
-    render_device_list();
-    update_details();
-    log_append("scan inputs=%d hidraw=%d logical=%d", g_scan.input_count, g_scan.count, g_devices.count);
+    /* Re-render the list only when the device SET changed (count, keys, plug-
+     * or expand-state). Selection-only changes are handled by the click path
+     * (update_row_styles), so the 2 s scan no longer rebuilds the list every
+     * tick — that full rebuild was the visible flicker / focus loss. Signature
+     * is an FNV-1a hash of the rendered state. */
+    uint64_t sig = 1469598103934665603ULL;       /* FNV-1a offset basis */
+#define SIG_MIX(p, n) do {                                              \
+        const unsigned char *_b = (const unsigned char *)(p);          \
+        for (size_t _i = 0; _i < (size_t)(n); ++_i) {                   \
+            sig ^= _b[_i];                                             \
+            sig *= 1099511628211ULL;                                   \
+        }                                                              \
+    } while (0)
+    SIG_MIX(&g_devices.count, sizeof(g_devices.count));
+    for (int i = 0; i < g_devices.count; ++i) {
+        const logical_device_t *item = &g_devices.items[i];
+        unsigned char st = (unsigned char)((item->plugged ? 1 : 0) |
+                                           (logical_device_can_expand(item) ? 2 : 0) |
+                                           (expand_key_is_set(item->key) ? 4 : 0));
+        SIG_MIX(item->key, strlen(item->key));
+        SIG_MIX(&st, 1);
+    }
+#undef SIG_MIX
+
+    static uint64_t s_last_sig;
+    static bool s_have_rendered;
+    if (!s_have_rendered || sig != s_last_sig) {
+        s_last_sig = sig;
+        s_have_rendered = true;
+        render_device_list();
+        update_details();
+        log_append("scan inputs=%d hidraw=%d logical=%d",
+                   g_scan.input_count, g_scan.count, g_devices.count);
+    }
 }
 
 static void refresh_timer_cb(lv_timer_t *timer)
@@ -599,6 +630,22 @@ static int create_window(int *width, int *height)
     return 0;
 }
 
+/* Route controller log lines into the app's buffered console. Thread-safe
+ * (log_append buffers under a mutex; the UI timer renders it). When: registered
+ * once at startup as the controller log sink. */
+static void ui_controller_log(const char *line)
+{
+    log_append("%s", line);
+}
+
+/* UI-thread timer: flush the buffered log to the on-screen console (~250 ms),
+ * so a burst of lines doesn't re-render the textarea per line. */
+static void log_flush_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    ctm_ui_log_flush();
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -650,6 +697,8 @@ int main(int argc, char **argv)
     refresh_devices();
     lv_timer_create(refresh_timer_cb, 2000, NULL);
     lv_timer_create(discovery_timer_cb, 2000, NULL);
+    lv_timer_create(log_flush_timer_cb, 250, NULL);
+    ctm_controller_set_log_sink(ui_controller_log);
 
     while (g_running) {
         SDL_Event event;
