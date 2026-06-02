@@ -28,9 +28,15 @@
 #include "lvgl.h"
 #include "draw/sdl/lv_draw_sdl.h"
 #include "ui_common.h"
+#include "ctm_monitor.h"   /* D8 device detection (live connect/disconnect) */
 
 
 static void render_device_list(void);
+
+/* D8 device-detection monitor: runs on its own thread; its callback logs each
+ * change and flags the UI to re-scan promptly, so the list is live. */
+static ctm_monitor_t *g_monitor;
+static volatile int g_monitor_dirty;
 
 static lv_obj_t *make_label(lv_obj_t *parent, const char *text, int x, int y, int w,
                             const lv_font_t *font, lv_color_t color)
@@ -646,6 +652,88 @@ static void log_flush_timer_cb(lv_timer_t *timer)
     ctm_ui_log_flush();
 }
 
+/* Monitor thread: a controller appeared (present=1) or disappeared (present=0).
+ * Log it (classified by the controller factory + identified) and flag the UI to
+ * re-scan. Thread-safe: touches only log_append + an int flag, never LVGL. */
+static void ui_monitor_cb(void *ud, const ctm_controller_dev_t *dev, int present)
+{
+    (void)ud;
+    const ctm_controller_ops_t *ops = ctm_controller_ops_for(dev);
+    log_append("monitor %s %s [%s:%s %s] %s",
+               present ? "connect" : "disconnect",
+               ops ? ops->kind : "?",
+               dev->vid[0] ? dev->vid : "----",
+               dev->pid[0] ? dev->pid : "----",
+               dev->bus[0] ? dev->bus : "-",
+               dev->path[0] ? dev->path : dev->name);
+    g_monitor_dirty = 1;
+}
+
+/* UI-thread timer: if the monitor flagged a change, re-scan + re-render now
+ * (event-driven liveness) rather than waiting for the 2 s fallback tick. */
+static void monitor_poll_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (g_monitor_dirty) {
+        g_monitor_dirty = 0;
+        refresh_devices();
+    }
+}
+
+/* UI-thread timer: refresh the detail panel's live-status strip for the
+ * selected device — connected/transport, input Hz (computed from the report
+ * counter delta), output count, and the controller's last event. ~500 ms. */
+static void status_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!g_detail_status_label) {
+        return;
+    }
+    if (g_selected_index < 0 || g_selected_index >= g_devices.count) {
+        lv_label_set_text(g_detail_status_label, "");
+        return;
+    }
+    const logical_device_t *item = &g_devices.items[g_selected_index];
+    int si = session_index_for_key(item->key);
+    ctm_controller_t *ctrl = (si >= 0) ? g_sessions[si].controller : NULL;
+    if (!ctrl) {
+        lv_label_set_text(g_detail_status_label, LV_SYMBOL_STOP "  not bridging");
+        return;
+    }
+
+    ctm_controller_status_t st;
+    ctm_controller_get_status(ctrl, &st);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+
+    /* Input rate = delta(reports_in)/delta(t); reset when the selected
+     * controller changes so a switch doesn't show a bogus spike. */
+    static const void *prev_ctrl;
+    static unsigned long prev_in;
+    static uint64_t prev_us;
+    double in_hz = 0.0;
+    if (prev_ctrl == (const void *)ctrl && prev_us != 0 && now > prev_us) {
+        double dt = (double)(now - prev_us) / 1000000.0;
+        if (dt > 0.0 && st.reports_in >= prev_in) {
+            in_hz = (double)(st.reports_in - prev_in) / dt;
+        }
+    }
+    prev_ctrl = (const void *)ctrl;
+    prev_in = st.reports_in;
+    prev_us = now;
+
+    char line[200];
+    snprintf(line, sizeof(line), "%s  %s | in %.0f Hz (%lu) | out %lu%s%s",
+             st.connected ? LV_SYMBOL_OK : LV_SYMBOL_REFRESH,
+             st.transport_enet ? "UDP" : "TCP",
+             in_hz, st.reports_in, st.reports_out,
+             st.last_event[0] ? "  |  " : "",
+             st.last_event);
+    lv_label_set_text(g_detail_status_label, line);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -699,6 +787,10 @@ int main(int argc, char **argv)
     lv_timer_create(discovery_timer_cb, 2000, NULL);
     lv_timer_create(log_flush_timer_cb, 250, NULL);
     ctm_controller_set_log_sink(ui_controller_log);
+    g_monitor = ctm_monitor_start(ui_monitor_cb, NULL);
+    log_append(g_monitor ? "monitor started (rescan 1s)" : "monitor start failed");
+    lv_timer_create(monitor_poll_timer_cb, 250, NULL);
+    lv_timer_create(status_timer_cb, 500, NULL);
 
     while (g_running) {
         SDL_Event event;
@@ -709,6 +801,7 @@ int main(int argc, char **argv)
         SDL_Delay(5);
     }
 
+    ctm_monitor_stop(g_monitor);
     if (g_texture) {
         SDL_DestroyTexture(g_texture);
     }

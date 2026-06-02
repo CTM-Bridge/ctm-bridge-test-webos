@@ -127,6 +127,7 @@ extern lv_obj_t *g_latency_value_label;
 extern lv_obj_t *g_haptics_value_label;
 extern lv_obj_t *g_headset_volume_value_label;
 extern lv_obj_t *g_speaker_volume_value_label;
+extern lv_obj_t *g_detail_status_label;   /* live bridging-status strip */
 extern lv_obj_t *g_ds5_patch_high_value_label;
 extern lv_obj_t *g_ds5_patch_low_value_label;
 extern lv_obj_t *g_ds5_patch2_high_value_label;

@@ -230,6 +230,7 @@ void update_details(void)
     g_ds5_patch_low_value_label = NULL;
     g_ds5_patch2_high_value_label = NULL;
     g_ds5_patch2_low_value_label = NULL;
+    g_detail_status_label = NULL;
 
     if (g_selected_index < 0 || g_selected_index >= g_devices.count) {
         detail_label(g_detail_panel, "No device selected", 0, 0, lv_obj_get_width(g_detail_panel),
@@ -258,5 +259,21 @@ void update_details(void)
     } else {
         build_generic_detail(g_detail_panel, item, width);
     }
+
+    /* Live bridging-status strip pinned to the panel bottom; filled by the UI
+     * status timer (status_timer_cb). Recreated on each rebuild — the no-
+     * selection path above leaves g_detail_status_label NULL so the timer
+     * no-ops and never touches a freed object. */
+    g_detail_status_label = lv_label_create(g_detail_panel);
+    lv_label_set_long_mode(g_detail_status_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(g_detail_status_label, width);
+    lv_obj_set_style_text_font(g_detail_status_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(g_detail_status_label, lv_color_hex(0x7dd3fc), 0);
+    lv_obj_set_style_bg_color(g_detail_status_label, lv_color_hex(0x0b1015), 0);
+    lv_obj_set_style_bg_opa(g_detail_status_label, LV_OPA_80, 0);
+    lv_obj_set_style_pad_ver(g_detail_status_label, 3, 0);
+    lv_obj_set_style_pad_hor(g_detail_status_label, 6, 0);
+    lv_label_set_text(g_detail_status_label, "");
+    lv_obj_align(g_detail_status_label, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 }
 

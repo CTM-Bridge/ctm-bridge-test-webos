@@ -65,6 +65,15 @@ typedef struct {
     void (*set_settings)(ctm_controller_t *c, const tv_bridge_worker_settings_t *s);
 } ctm_controller_ops_t;
 
+/* Live bridging status — read-only snapshot for the UI status panel. */
+typedef struct {
+    bool connected;              /* a session is up (handshake done, looping) */
+    bool transport_enet;         /* true = ENet/UDP, false = TCP */
+    unsigned long reports_in;    /* input reports forwarded to the host */
+    unsigned long reports_out;   /* output reports written to the device */
+    char last_event[96];         /* most recent controller log line */
+} ctm_controller_status_t;
+
 /* --- lifecycle (controller_common.c) ----------------------------------------
  * Each controller runs in isolation: its own pump (reader + session threads),
  * HID fd, transport, settings, and per-MAC log file. */
@@ -73,6 +82,7 @@ int  ctm_controller_plug_in(ctm_controller_t *c, const char *host, int port);
 void ctm_controller_plug_out(ctm_controller_t *c);
 void ctm_controller_set_settings(ctm_controller_t *c, const tv_bridge_worker_settings_t *s);
 void ctm_controller_get_settings(ctm_controller_t *c, tv_bridge_worker_settings_t *out);
+void ctm_controller_get_status(ctm_controller_t *c, ctm_controller_status_t *out);
 void ctm_controller_destroy(ctm_controller_t *c);
 
 /* Register a sink for controller log lines (e.g. the app's on-screen console).

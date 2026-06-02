@@ -84,6 +84,16 @@ struct ctm_controller {
     int evdev_grab_count;
 
     FILE *log;
+
+    /* Live status for the UI panel. Counters are single-writer (reports_in:
+     * reader thread; reports_out: session thread) and read advisorily;
+     * connected/transport/last_event are guarded by status_mutex. */
+    pthread_mutex_t status_mutex;
+    volatile int st_connected;
+    volatile int st_transport_enet;
+    volatile unsigned long st_reports_in;
+    volatile unsigned long st_reports_out;
+    char st_last_event[96];
 };
 
 /* ENet is process-global; init once for all controllers, never deinit. */
@@ -128,6 +138,9 @@ static void ctl_log(ctm_controller_t *c, const char *fmt, ...)
         fprintf(c->log, "%s\n", body);
         fflush(c->log);
     }
+    pthread_mutex_lock(&c->status_mutex);
+    snprintf(c->st_last_event, sizeof(c->st_last_event), "%s", body);
+    pthread_mutex_unlock(&c->status_mutex);
     if (g_log_sink) {
         char line[600];
         snprintf(line, sizeof(line), "%s: %s", kind, body);
@@ -387,7 +400,11 @@ static int hid_write_report(ctm_controller_t *c, const uint8_t *data, size_t len
     pthread_mutex_lock(&c->hid_mutex);
     ssize_t n = write(c->hid_fd, patched, patched_len);
     pthread_mutex_unlock(&c->hid_mutex);
-    return n == (ssize_t)patched_len ? 0 : -1;
+    if (n == (ssize_t)patched_len) {
+        c->st_reports_out++;
+        return 0;
+    }
+    return -1;
 }
 
 /* Flush queued paced reports as their schedule comes due. When: top of every
@@ -435,6 +452,7 @@ static void *input_thread_main(void *arg)
                     c->stop = 1;
                     break;
                 }
+                c->st_reports_in++;
                 continue;
             }
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
@@ -577,6 +595,11 @@ static void run_session(ctm_controller_t *c, const ctmb_device_caps_t *caps,
          c->host, c->port, c->dev.path, caps->product,
          c->xport.kind == CTM_TRANSPORT_ENET ? "ENet/UDP" : "TCP");
 
+    pthread_mutex_lock(&c->status_mutex);
+    c->st_connected = 1;
+    c->st_transport_enet = (c->xport.kind == CTM_TRANSPORT_ENET) ? 1 : 0;
+    pthread_mutex_unlock(&c->status_mutex);
+
     int link_alive = 1;
     while (!c->stop && link_alive) {
         drain_paced(c, paced_q, &paced_head, &paced_count, &next_paced_us, host_cfg.bt_pace_us);
@@ -621,6 +644,10 @@ static void run_session(ctm_controller_t *c, const ctmb_device_caps_t *caps,
             }
         }
     }
+
+    pthread_mutex_lock(&c->status_mutex);
+    c->st_connected = 0;
+    pthread_mutex_unlock(&c->status_mutex);
 
     if (c->wake_pipe[1] >= 0) (void)write(c->wake_pipe[1], "x", 1);
     if (c->input_thread_started) {
@@ -692,6 +719,7 @@ ctm_controller_t *ctm_controller_create(const ctm_controller_dev_t *dev)
     for (int i = 0; i < MAX_EVDEV_GRABS; ++i) c->evdev_grabs[i].fd = -1;
     pthread_mutex_init(&c->hid_mutex, NULL);
     pthread_mutex_init(&c->settings_mutex, NULL);
+    pthread_mutex_init(&c->status_mutex, NULL);
     return c;
 }
 
@@ -780,6 +808,22 @@ void ctm_controller_get_settings(ctm_controller_t *c, tv_bridge_worker_settings_
     *out = copy_settings(c);
 }
 
+/* Snapshot live bridging status for the UI panel. When: the UI status timer
+ * (~500 ms). connected/transport/last_event are read under status_mutex; the
+ * report counters are read advisorily (single-writer, monotonic). */
+void ctm_controller_get_status(ctm_controller_t *c, ctm_controller_status_t *out)
+{
+    if (!c || !out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&c->status_mutex);
+    out->connected = c->st_connected ? true : false;
+    out->transport_enet = c->st_transport_enet ? true : false;
+    snprintf(out->last_event, sizeof(out->last_event), "%s", c->st_last_event);
+    pthread_mutex_unlock(&c->status_mutex);
+    out->reports_in = c->st_reports_in;
+    out->reports_out = c->st_reports_out;
+}
+
 /* Free an idle (already plugged-out) controller. When: the device is removed
  * from the list. */
 void ctm_controller_destroy(ctm_controller_t *c)
@@ -787,6 +831,7 @@ void ctm_controller_destroy(ctm_controller_t *c)
     if (!c) return;
     pthread_mutex_destroy(&c->hid_mutex);
     pthread_mutex_destroy(&c->settings_mutex);
+    pthread_mutex_destroy(&c->status_mutex);
     free(c);
 }
 
