@@ -1,0 +1,678 @@
+#include <SDL.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/hidraw.h>
+#endif
+
+#include "lvgl.h"
+#include "draw/sdl/lv_draw_sdl.h"
+#include "ui_common.h"
+
+
+static void render_device_list(void);
+
+static lv_obj_t *make_label(lv_obj_t *parent, const char *text, int x, int y, int w,
+                            const lv_font_t *font, lv_color_t color)
+{
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, text && text[0] ? text : "-");
+    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(label, w);
+    lv_obj_set_pos(label, x, y);
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_style_text_color(label, color, 0);
+    return label;
+}
+
+static void style_row(lv_obj_t *row, bool selected)
+{
+    lv_obj_set_style_radius(row, 8, 0);
+    lv_obj_set_style_border_width(row, selected ? 2 : 1, 0);
+    lv_obj_set_style_border_color(row, selected ? lv_color_hex(0x38bdf8) : lv_color_hex(0x263540), 0);
+    lv_obj_set_style_bg_color(row, selected ? lv_color_hex(0x12384a) : lv_color_hex(0x18232c), 0);
+    lv_obj_set_style_bg_color(row, selected ? lv_color_hex(0x16455d) : lv_color_hex(0x202e38), LV_STATE_PRESSED);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void update_row_styles(void)
+{
+    for (int i = 0; i < g_devices.count; ++i) {
+        if (g_row_buttons[i]) {
+            style_row(g_row_buttons[i], i == g_selected_index);
+        }
+    }
+}
+
+static void discovery_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    bool old = g_agent_online;
+    if (discover_agent_once() && !old) {
+        log_append("Windows agent found at %s:%d", g_agent_host, g_agent_port);
+    }
+}
+
+static void row_clicked_cb(lv_event_t *event)
+{
+    int index = (int)(intptr_t)lv_event_get_user_data(event);
+    if (index < 0 || index >= g_devices.count) {
+        return;
+    }
+    g_selected_index = index;
+    snprintf(g_selected_key, sizeof(g_selected_key), "%s", g_devices.items[index].key);
+    update_row_styles();
+    update_details();
+}
+
+static void plug_button_cb(lv_event_t *event)
+{
+    int index = (int)(intptr_t)lv_event_get_user_data(event);
+    if (index < 0 || index >= g_devices.count) {
+        return;
+    }
+
+    logical_device_t *item = &g_devices.items[index];
+    bool requested_state = !item->plugged;
+    if (requested_state) {
+        if (!plug_in_item(item)) {
+            update_details();
+            return;
+        }
+    } else {
+        stop_session(item->key);
+        log_append("plug out requested for %s", item->name);
+    }
+
+    item->plugged = requested_state;
+    set_plug_key(item->key, item->plugged);
+    g_selected_index = index;
+    snprintf(g_selected_key, sizeof(g_selected_key), "%s", item->key);
+
+    if (g_plug_labels[index]) {
+        lv_label_set_text(g_plug_labels[index], item->plugged ? "Plug out" : "Plug in");
+    }
+    update_row_styles();
+    update_details();
+}
+
+static void expand_button_cb(lv_event_t *event)
+{
+    int index = (int)(intptr_t)lv_event_get_user_data(event);
+    if (index < 0 || index >= g_devices.count) {
+        return;
+    }
+
+    logical_device_t *item = &g_devices.items[index];
+    if (!logical_device_can_expand(item)) {
+        return;
+    }
+
+    bool expanded = !expand_key_is_set(item->key);
+    set_expand_key(item->key, expanded);
+    g_selected_index = index;
+    snprintf(g_selected_key, sizeof(g_selected_key), "%s", item->key);
+    render_device_list();
+    update_details();
+}
+
+static void render_device_list(void)
+{
+    lv_obj_clean(g_device_list);
+    memset(g_row_buttons, 0, sizeof(g_row_buttons));
+    memset(g_plug_labels, 0, sizeof(g_plug_labels));
+    memset(g_expand_labels, 0, sizeof(g_expand_labels));
+
+    if (g_devices.count == 0) {
+        lv_obj_t *empty = lv_label_create(g_device_list);
+        lv_label_set_text(empty, "No HID devices visible to the native app");
+        lv_obj_set_style_text_font(empty, &lv_font_montserrat_18, 0);
+        lv_obj_set_style_text_color(empty, lv_color_hex(0xb6c5cf), 0);
+        lv_obj_set_pos(empty, 18, 22);
+        return;
+    }
+
+    const int row_h = 60;
+    const int child_h = 38;
+    const int gap = 8;
+    const int row_w = g_device_list_width - 20;
+    const int button_w = 112;
+    const int expand_w = 78;
+    int y = 0;
+
+    for (int i = 0; i < g_devices.count; ++i) {
+        const logical_device_t *item = &g_devices.items[i];
+        const bool expandable = logical_device_can_expand(item);
+        const bool expanded = expandable && expand_key_is_set(item->key);
+        lv_obj_t *row = lv_obj_create(g_device_list);
+        g_row_buttons[i] = row;
+        lv_obj_set_pos(row, 0, y);
+        lv_obj_set_size(row, row_w, row_h);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (lv_group_get_default()) {
+            lv_group_add_obj(lv_group_get_default(), row);
+        }
+        style_row(row, i == g_selected_index);
+
+        int name_x = expandable ? expand_w + 18 : 16;
+        if (expandable) {
+            lv_obj_t *expand_btn = lv_btn_create(row);
+            lv_obj_set_size(expand_btn, expand_w, 34);
+            lv_obj_set_pos(expand_btn, 12, 13);
+            lv_obj_set_style_radius(expand_btn, 6, 0);
+            lv_obj_set_style_bg_color(expand_btn, expanded ? lv_color_hex(0x334155) : lv_color_hex(0x1f2933), 0);
+            lv_obj_set_style_bg_color(expand_btn, lv_color_hex(0x475569), LV_STATE_PRESSED);
+            lv_obj_add_event_cb(expand_btn, expand_button_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            if (lv_group_get_default()) {
+                lv_group_add_obj(lv_group_get_default(), expand_btn);
+            }
+            g_expand_labels[i] = lv_label_create(expand_btn);
+            lv_label_set_text(g_expand_labels[i], expanded ? "Hide" : "Show");
+            lv_obj_set_style_text_font(g_expand_labels[i], &lv_font_montserrat_14, 0);
+            lv_obj_center(g_expand_labels[i]);
+        }
+
+        make_label(row, item->name, name_x, 20, row_w - name_x - button_w - 30,
+                   &lv_font_montserrat_18, lv_color_hex(0xf5f8fa));
+
+        lv_obj_t *plug_btn = lv_btn_create(row);
+        lv_obj_set_size(plug_btn, button_w, 38);
+        lv_obj_set_pos(plug_btn, row_w - button_w - 14, 14);
+        lv_obj_set_style_radius(plug_btn, 6, 0);
+        lv_obj_set_style_bg_color(plug_btn, item->plugged ? lv_color_hex(0x7f1d1d) : lv_color_hex(0x0f766e), 0);
+        lv_obj_set_style_bg_color(plug_btn, item->plugged ? lv_color_hex(0x991b1b) : lv_color_hex(0x0d9488), LV_STATE_PRESSED);
+        lv_obj_add_event_cb(plug_btn, plug_button_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (lv_group_get_default()) {
+            lv_group_add_obj(lv_group_get_default(), plug_btn);
+        }
+        g_plug_labels[i] = lv_label_create(plug_btn);
+        lv_label_set_text(g_plug_labels[i], item->plugged ? "Plug out" : "Plug in");
+        lv_obj_set_style_text_font(g_plug_labels[i], &lv_font_montserrat_14, 0);
+        lv_obj_center(g_plug_labels[i]);
+
+        y += row_h + gap;
+
+        if (expanded) {
+            for (int child = 0; child < item->device_count; ++child) {
+                int scan_index = item->device_indices[child];
+                if (scan_index < 0 || scan_index >= g_scan.count) {
+                    continue;
+                }
+                const device_info_t *dev = &g_scan.devices[scan_index];
+                lv_obj_t *subrow = lv_obj_create(g_device_list);
+                lv_obj_set_pos(subrow, 28, y);
+                lv_obj_set_size(subrow, row_w - 28, child_h);
+                lv_obj_clear_flag(subrow, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_set_style_radius(subrow, 6, 0);
+                lv_obj_set_style_border_width(subrow, 1, 0);
+                lv_obj_set_style_border_color(subrow, lv_color_hex(0x263540), 0);
+                lv_obj_set_style_bg_color(subrow, lv_color_hex(0x111a21), 0);
+                lv_obj_set_style_pad_all(subrow, 0, 0);
+
+                char line[384];
+                snprintf(line, sizeof(line), "d%d  %s  %s",
+                         child + 1,
+                         dev->hidraw[0] ? dev->hidraw : dev->node,
+                         dev->name[0] ? dev->name : "HID interface");
+                make_label(subrow, line, 14, 10, row_w - 58,
+                           &lv_font_montserrat_14, lv_color_hex(0xb6c5cf));
+                y += child_h + 4;
+            }
+            y += gap;
+        }
+    }
+}
+
+static void refresh_devices(void)
+{
+    enumerate_devices(&g_scan);
+    build_logical_devices(&g_scan, &g_devices);
+    publish_bt_macs();
+
+    int selected = -1;
+    if (g_selected_key[0]) {
+        for (int i = 0; i < g_devices.count; ++i) {
+            if (strcmp(g_devices.items[i].key, g_selected_key) == 0) {
+                selected = i;
+                break;
+            }
+        }
+    }
+    if (selected < 0 && g_devices.count > 0) {
+        selected = 0;
+        snprintf(g_selected_key, sizeof(g_selected_key), "%s", g_devices.items[0].key);
+    }
+    g_selected_index = selected;
+
+    char status[96];
+    snprintf(status, sizeof(status), "%d device%s | Windows %s",
+             g_devices.count,
+             g_devices.count == 1 ? "" : "s",
+             g_agent_online ? g_agent_host : "not found");
+    lv_label_set_text(g_status_label, status);
+
+    render_device_list();
+    update_details();
+    log_append("scan inputs=%d hidraw=%d logical=%d", g_scan.input_count, g_scan.count, g_devices.count);
+}
+
+static void refresh_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    refresh_devices();
+}
+
+static void refresh_button_cb(lv_event_t *event)
+{
+    (void)event;
+    refresh_devices();
+}
+
+static void debug_button_cb(lv_event_t *event)
+{
+    (void)event;
+    g_debug_visible = !g_debug_visible;
+    if (g_debug_visible) {
+        lv_obj_clear_flag(g_log_area, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(g_debug_button_label, "Hide Debug");
+        log_append("debug console shown");
+    } else {
+        lv_obj_add_flag(g_log_area, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(g_debug_button_label, "Show Debug");
+    }
+}
+
+static void keypad_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    (void)drv;
+    data->key = g_key;
+    if (g_key_pending) {
+        data->state = LV_INDEV_STATE_PRESSED;
+        g_key_pending = false;
+    } else {
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+}
+
+static void pointer_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    (void)drv;
+    data->point.x = g_pointer_x;
+    data->point.y = g_pointer_y;
+    data->state = g_pointer_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+static void set_key(uint32_t key)
+{
+    g_key = key;
+    g_key_pending = true;
+}
+
+static void handle_sdl_event(const SDL_Event *event)
+{
+    switch (event->type) {
+        case SDL_QUIT:
+            g_running = false;
+            break;
+        case SDL_MOUSEMOTION:
+            g_pointer_x = event->motion.x;
+            g_pointer_y = event->motion.y;
+            break;
+        case SDL_MOUSEBUTTONDOWN:
+            g_pointer_x = event->button.x;
+            g_pointer_y = event->button.y;
+            g_pointer_down = true;
+            break;
+        case SDL_MOUSEBUTTONUP:
+            g_pointer_x = event->button.x;
+            g_pointer_y = event->button.y;
+            g_pointer_down = false;
+            break;
+        case SDL_KEYDOWN:
+            switch (event->key.keysym.sym) {
+                case SDLK_UP: set_key(LV_KEY_UP); break;
+                case SDLK_DOWN: set_key(LV_KEY_DOWN); break;
+                case SDLK_LEFT: set_key(LV_KEY_LEFT); break;
+                case SDLK_RIGHT: set_key(LV_KEY_RIGHT); break;
+                case SDLK_RETURN:
+                case SDLK_KP_ENTER:
+                case SDLK_SPACE:
+                    set_key(LV_KEY_ENTER);
+                    break;
+                case SDLK_TAB:
+                    set_key(LV_KEY_NEXT);
+                    break;
+                case SDLK_BACKSPACE:
+                case SDLK_ESCAPE:
+                case SDLK_q:
+                    g_running = false;
+                    break;
+#ifdef SDLK_AC_BACK
+                case SDLK_AC_BACK:
+                    g_running = false;
+                    break;
+#endif
+                default:
+                    break;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void display_flush_cb(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_t *src)
+{
+    LV_UNUSED(src);
+    if (area->x2 < 0 || area->y2 < 0 ||
+        area->x1 > disp_drv->hor_res - 1 || area->y1 > disp_drv->ver_res - 1) {
+        lv_disp_flush_ready(disp_drv);
+        return;
+    }
+
+    if (lv_disp_flush_is_last(disp_drv)) {
+        SDL_SetRenderTarget(g_renderer, NULL);
+        SDL_SetRenderDrawColor(g_renderer, 17, 22, 26, 255);
+        SDL_RenderClear(g_renderer);
+        SDL_SetTextureBlendMode(g_texture, SDL_BLENDMODE_BLEND);
+        SDL_RenderCopy(g_renderer, g_texture, NULL, NULL);
+        SDL_RenderPresent(g_renderer);
+        SDL_SetRenderTarget(g_renderer, g_texture);
+    }
+    lv_disp_flush_ready(disp_drv);
+}
+
+static int init_lvgl_display(int width, int height)
+{
+    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!g_renderer) {
+        g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!g_renderer) {
+        log_append("SDL_CreateRenderer failed: %s", SDL_GetError());
+        return -1;
+    }
+
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    g_texture = lv_draw_sdl_create_screen_texture(g_renderer, width, height);
+    if (!g_texture) {
+        log_append("lv_draw_sdl_create_screen_texture failed: %s", SDL_GetError());
+        return -1;
+    }
+
+    lv_disp_draw_buf_init(&g_draw_buf, g_texture, NULL, (uint32_t)(width * height));
+    lv_disp_drv_init(&g_disp_drv);
+    g_sdl_param.renderer = g_renderer;
+    g_sdl_param.user_data = NULL;
+    g_disp_drv.user_data = &g_sdl_param;
+    g_disp_drv.draw_buf = &g_draw_buf;
+    g_disp_drv.flush_cb = display_flush_cb;
+    g_disp_drv.hor_res = (lv_coord_t)width;
+    g_disp_drv.ver_res = (lv_coord_t)height;
+    g_disp_drv.dpi = 160;
+    SDL_SetRenderTarget(g_renderer, g_texture);
+
+    lv_disp_t *disp = lv_disp_drv_register(&g_disp_drv);
+    if (!disp) {
+        log_append("lv_disp_drv_register failed");
+        return -1;
+    }
+    lv_disp_set_default(disp);
+    return 0;
+}
+
+static lv_obj_t *make_button(lv_obj_t *parent, const char *text, lv_event_cb_t cb)
+{
+    lv_obj_t *btn = lv_btn_create(parent);
+    lv_obj_set_size(btn, 150, 44);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = lv_label_create(btn);
+    lv_label_set_text(label, text);
+    lv_obj_center(label);
+    return label;
+}
+
+static void build_ui(int width, int height)
+{
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x11161a), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+    lv_obj_t *header = lv_obj_create(scr);
+    lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(header, 0, 0);
+    lv_obj_set_size(header, width, 72);
+    lv_obj_set_style_radius(header, 0, 0);
+    lv_obj_set_style_border_width(header, 0, 0);
+    lv_obj_set_style_bg_color(header, lv_color_hex(0x18232c), 0);
+    lv_obj_set_style_pad_all(header, 0, 0);
+
+    lv_obj_t *title = lv_label_create(header);
+    lv_label_set_text(title, "CTM Device Bridge");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xf5f8fa), 0);
+    lv_obj_set_pos(title, 28, 20);
+
+    g_status_label = lv_label_create(header);
+    lv_label_set_text(g_status_label, "starting");
+    lv_obj_set_style_text_font(g_status_label, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(g_status_label, lv_color_hex(0xaab6bf), 0);
+    lv_obj_align(g_status_label, LV_ALIGN_RIGHT_MID, -350, 0);
+
+    lv_obj_t *refresh_label = make_button(header, "Refresh", refresh_button_cb);
+    lv_obj_set_pos(lv_obj_get_parent(refresh_label), width - 330, 14);
+
+    g_debug_button_label = make_button(header, "Hide Debug", debug_button_cb);
+    lv_obj_set_pos(lv_obj_get_parent(g_debug_button_label), width - 170, 14);
+
+    int margin = 24;
+    int top = 96;
+    int content_h = height - top - margin;
+    int left_w = (width * 42) / 100;
+    if (left_w < 520) left_w = 520;
+    if (left_w > width - 620) left_w = width - 620;
+    int right_x = margin + left_w + 16;
+    int right_w = width - right_x - margin;
+
+    lv_obj_t *left = lv_obj_create(scr);
+    lv_obj_set_pos(left, margin, top);
+    lv_obj_set_size(left, left_w, content_h);
+    lv_obj_set_style_radius(left, 8, 0);
+    lv_obj_set_style_bg_color(left, lv_color_hex(0x121a20), 0);
+    lv_obj_set_style_border_width(left, 1, 0);
+    lv_obj_set_style_border_color(left, lv_color_hex(0x2c3d49), 0);
+    lv_obj_set_style_pad_all(left, 0, 0);
+
+    lv_obj_t *devices_title = lv_label_create(left);
+    lv_label_set_text(devices_title, "Devices");
+    lv_obj_set_style_text_font(devices_title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(devices_title, lv_color_hex(0xf5f8fa), 0);
+    lv_obj_set_pos(devices_title, 18, 14);
+
+    lv_obj_t *devices_hint = lv_label_create(left);
+    lv_label_set_text(devices_hint, "Live HID devices");
+    lv_label_set_long_mode(devices_hint, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(devices_hint, left_w - 220);
+    lv_obj_set_style_text_font(devices_hint, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(devices_hint, lv_color_hex(0x8fa4af), 0);
+    lv_obj_set_pos(devices_hint, 118, 18);
+
+    g_device_list_width = left_w - 24;
+    g_device_list = lv_obj_create(left);
+    lv_obj_set_pos(g_device_list, 12, 56);
+    lv_obj_set_size(g_device_list, g_device_list_width, content_h - 68);
+    lv_obj_set_style_bg_opa(g_device_list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(g_device_list, 0, 0);
+    lv_obj_set_style_pad_all(g_device_list, 0, 0);
+    lv_obj_set_scrollbar_mode(g_device_list, LV_SCROLLBAR_MODE_AUTO);
+
+    lv_obj_t *right = lv_obj_create(scr);
+    lv_obj_set_pos(right, right_x, top);
+    lv_obj_set_size(right, right_w, content_h);
+    lv_obj_clear_flag(right, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(right, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_radius(right, 8, 0);
+    lv_obj_set_style_bg_color(right, lv_color_hex(0x10171d), 0);
+    lv_obj_set_style_border_width(right, 1, 0);
+    lv_obj_set_style_border_color(right, lv_color_hex(0x2c3d49), 0);
+    lv_obj_set_style_pad_all(right, 16, 0);
+
+    lv_obj_t *detail_title = lv_label_create(right);
+    lv_label_set_text(detail_title, "Details");
+    lv_obj_set_style_text_font(detail_title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(detail_title, lv_color_hex(0xf5f8fa), 0);
+    lv_obj_set_pos(detail_title, 0, 0);
+
+    g_detail_panel = lv_obj_create(right);
+    lv_obj_set_pos(g_detail_panel, 0, 44);
+    lv_obj_set_size(g_detail_panel, right_w - 28, content_h - 292);
+    lv_obj_set_style_bg_opa(g_detail_panel, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(g_detail_panel, 0, 0);
+    lv_obj_set_style_pad_all(g_detail_panel, 0, 0);
+    lv_obj_clear_flag(g_detail_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(g_detail_panel, LV_DIR_NONE);
+    lv_obj_set_scrollbar_mode(g_detail_panel, LV_SCROLLBAR_MODE_OFF);
+
+    g_log_area = lv_textarea_create(right);
+    lv_obj_set_pos(g_log_area, 0, content_h - 230);
+    lv_obj_set_size(g_log_area, right_w - 28, 214);
+    lv_textarea_set_cursor_click_pos(g_log_area, false);
+    lv_textarea_set_one_line(g_log_area, false);
+    lv_textarea_set_text(g_log_area, "");
+    lv_obj_set_style_text_font(g_log_area, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_bg_color(g_log_area, lv_color_hex(0x0b1116), 0);
+    lv_obj_set_style_border_color(g_log_area, lv_color_hex(0x263540), 0);
+
+    lv_group_t *group = lv_group_create();
+    lv_group_set_default(group);
+    lv_group_add_obj(group, lv_obj_get_parent(refresh_label));
+    lv_group_add_obj(group, lv_obj_get_parent(g_debug_button_label));
+}
+
+static int create_window(int *width, int *height)
+{
+    SDL_DisplayMode mode;
+    int win_w = 1280;
+    int win_h = 720;
+    if (SDL_GetDisplayMode(0, 0, &mode) == 0 && mode.w > 0 && mode.h > 0) {
+        win_w = mode.w;
+        win_h = mode.h;
+    }
+
+    g_window = SDL_CreateWindow("CTM Device Bridge",
+                                SDL_WINDOWPOS_UNDEFINED,
+                                SDL_WINDOWPOS_UNDEFINED,
+                                win_w,
+                                win_h,
+                                SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!g_window) {
+        log_append("SDL_CreateWindow failed: %s", SDL_GetError());
+        return -1;
+    }
+    SDL_GetWindowSize(g_window, width, height);
+    if (*width <= 0 || *height <= 0) {
+        *width = win_w;
+        *height = win_h;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_EVENTS) != 0) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    lv_init();
+
+    int width = 0;
+    int height = 0;
+    if (create_window(&width, &height) != 0 || init_lvgl_display(width, height) != 0) {
+        SDL_Quit();
+        return 1;
+    }
+
+    build_ui(width, height);
+
+    static lv_indev_drv_t keypad_drv;
+    lv_indev_drv_init(&keypad_drv);
+    keypad_drv.type = LV_INDEV_TYPE_KEYPAD;
+    keypad_drv.read_cb = keypad_read_cb;
+    lv_indev_t *keypad = lv_indev_drv_register(&keypad_drv);
+    lv_indev_set_group(keypad, lv_group_get_default());
+
+    static lv_indev_drv_t pointer_drv;
+    lv_indev_drv_init(&pointer_drv);
+    pointer_drv.type = LV_INDEV_TYPE_POINTER;
+    pointer_drv.read_cb = pointer_read_cb;
+    lv_indev_drv_register(&pointer_drv);
+
+    log_append("SDL/LVGL UI started");
+    log_append("uid=%u gid=%u", (unsigned)getuid(), (unsigned)getgid());
+    log_append("/sys entries=%d /sys/class/input entries=%d /dev entries=%d /dev/input entries=%d",
+               count_dir_entries("/sys"),
+               count_dir_entries("/sys/class/input"),
+               count_dir_entries("/dev"),
+               count_dir_entries("/dev/input"));
+    if (pthread_create(&g_stop_sniff_thread, NULL, stop_sniff_worker, NULL) == 0) {
+        g_stop_sniff_thread_started = true;
+        log_append("stopSniff worker interval=500ms");
+    } else {
+        log_append("stopSniff worker start failed");
+    }
+    discover_agent_once();
+    refresh_devices();
+    lv_timer_create(refresh_timer_cb, 2000, NULL);
+    lv_timer_create(discovery_timer_cb, 2000, NULL);
+
+    while (g_running) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            handle_sdl_event(&event);
+        }
+        lv_timer_handler();
+        SDL_Delay(5);
+    }
+
+    if (g_texture) {
+        SDL_DestroyTexture(g_texture);
+    }
+    if (g_renderer) {
+        SDL_DestroyRenderer(g_renderer);
+    }
+    if (g_window) {
+        SDL_DestroyWindow(g_window);
+    }
+    if (g_stop_sniff_thread_started) {
+        pthread_join(g_stop_sniff_thread, NULL);
+    }
+    release_local_sessions_on_exit();
+    SDL_Quit();
+    return 0;
+}

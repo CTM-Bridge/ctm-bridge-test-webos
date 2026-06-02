@@ -20,6 +20,8 @@
 
 #include "ctm_bridge_protocol.h"
 #include "enet_transport.h"
+#include "ctm_hid.h"
+#include "ctm_transport.h"
 
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -98,177 +100,9 @@ static void log_line(const char *fmt, ...) {
     fputc('\n', stderr);
 }
 
-static uint64_t now_us(void) {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
-}
 
-static int set_keepalive(int fd) {
-    int yes = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes)) < 0) return -1;
-    int nodelay = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    return 0;
-}
-
-static int writen(int fd, const void *buf, size_t n) {
-    const uint8_t *p = (const uint8_t *)buf;
-    while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        p += w; n -= (size_t)w;
-    }
-    return 0;
-}
-
-static int readn(int fd, void *buf, size_t n) {
-    uint8_t *p = (uint8_t *)buf;
-    while (n) {
-        ssize_t r = recv(fd, p, n, 0);
-        if (r == 0) return 0;
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        p += r; n -= (size_t)r;
-    }
-    return 1;
-}
-
-static int send_msg(int fd, uint16_t type, uint32_t flags, uint32_t seq, uint32_t request_id,
-                    const void *payload, uint32_t payload_len) {
-    ctmb_header_t hdr = {0};
-    hdr.magic = CTMB_MAGIC;
-    hdr.version = CTMB_VERSION;
-    hdr.type = type;
-    hdr.flags = flags;
-    hdr.sequence = seq;
-    hdr.timestamp_us = now_us();
-    hdr.request_id = request_id;
-    hdr.payload_len = payload_len;
-    if (writen(fd, &hdr, sizeof(hdr)) < 0) return -1;
-    if (payload_len && writen(fd, payload, payload_len) < 0) return -1;
-    return 0;
-}
-
-/* --- Transport abstraction (additive) -----------------------------------
- *
- * handle_client() used to talk to a raw TCP client fd. To add the ENet/UDP
- * option without touching the proven TCP path, it now goes through hb_transport.
- * HB_TRANSPORT_TCP wraps the unchanged fd helpers (send_msg/readn + poll);
- * HB_TRANSPORT_ENET wraps a ctm_enet_client_t. The dial-out dual-probe in main()
- * picks which one is live; the listen (server) path is always TCP. One framed
- * ctmb message per reliable ENet packet, matching src/main.c byte-for-byte. */
-typedef enum {
-    HB_TRANSPORT_TCP = 0,
-    HB_TRANSPORT_ENET = 1
-} hb_transport_kind_t;
-
-typedef struct {
-    hb_transport_kind_t kind;
-    int fd;                      /* HB_TRANSPORT_TCP */
-    ctm_enet_client_t *enet;     /* HB_TRANSPORT_ENET */
-} hb_transport_t;
-
-/* Send one framed message over whichever transport is live. For ENet the
- * sequence is stamped internally by enet_client_send_msg (the seq argument is
- * ignored, as on the TCP side it is only a monotonic counter). Returns 0 on
- * success, -1 on failure. */
-static int transport_send_msg(hb_transport_t *t, uint16_t type, uint32_t flags, uint32_t seq,
-                              uint32_t request_id, const void *payload, uint32_t payload_len) {
-    if (!t) return -1;
-    if (t->kind == HB_TRANSPORT_ENET) {
-        return enet_client_send_msg(t->enet, type, flags, request_id, payload, payload_len);
-    }
-    return send_msg(t->fd, type, flags, seq, request_id, payload, payload_len);
-}
-
-/* Pop one received message. Returns 1 if one was available (fills *hdr and, for
- * non-empty payloads, mallocs *payload which the caller frees), 0 if none right
- * now, -1 if the link dropped / a bad header arrived. For TCP this reads one
- * whole message; for ENet it pops from the inbox the service pump filled. */
-static int transport_recv_msg(hb_transport_t *t, ctmb_header_t *hdr, uint8_t **payload) {
-    *payload = NULL;
-    if (!t) return -1;
-    if (t->kind == HB_TRANSPORT_ENET) {
-        return enet_client_recv_msg(t->enet, hdr, payload);
-    }
-    int rr = readn(t->fd, hdr, sizeof(*hdr));
-    if (rr <= 0) return -1; /* 0 = peer closed, <0 = error */
-    if (hdr->magic != CTMB_MAGIC || hdr->payload_len > CTMB_MAX_PAYLOAD) {
-        log_line("bad header magic=%08x len=%u", hdr->magic, hdr->payload_len);
-        return -1;
-    }
-    if (hdr->payload_len) {
-        *payload = (uint8_t *)malloc(hdr->payload_len);
-        if (!*payload) { log_line("oom"); return -1; }
-        if (readn(t->fd, *payload, hdr->payload_len) <= 0) {
-            free(*payload);
-            *payload = NULL;
-            return -1;
-        }
-    }
-    return 1;
-}
-
-static uint32_t hid_item_u32(const uint8_t *p, size_t n) {
-    uint32_t v = 0;
-    for (size_t i = 0; i < n && i < 4; i++) v |= ((uint32_t)p[i]) << (i * 8);
-    return v;
-}
-
-static void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, ctmb_device_caps_t *caps) {
-    uint32_t report_size = 0, report_count = 0, report_id = 0;
-    uint32_t max_in = 0, max_out = 0, max_feature = 0;
-    for (uint32_t i = 0; i < desc_len;) {
-        uint8_t b = desc[i++];
-        if (b == 0xfe) {
-            if (i + 2 > desc_len) break;
-            uint8_t long_len = desc[i++];
-            i++; /* long item tag */
-            if (i + long_len > desc_len) break;
-            i += long_len;
-            continue;
-        }
-        uint32_t size_code = b & 0x03;
-        uint32_t item_len = size_code == 3 ? 4 : size_code;
-        uint8_t type = (uint8_t)((b >> 2) & 0x03);
-        uint8_t tag = (uint8_t)((b >> 4) & 0x0f);
-        if (i + item_len > desc_len) break;
-        uint32_t value = hid_item_u32(desc + i, item_len);
-        i += item_len;
-
-        if (type == 1) {
-            if (tag == 7) report_size = value;
-            else if (tag == 8) report_id = value & 0xff;
-            else if (tag == 9) report_count = value;
-        } else if (type == 0 && (tag == 8 || tag == 9 || tag == 11)) {
-            uint32_t bits = report_size * report_count;
-            uint32_t bytes = (bits + 7) / 8 + (report_id ? 1 : 0);
-            if (tag == 8 && bytes > max_in) max_in = bytes;
-            else if (tag == 9 && bytes > max_out) max_out = bytes;
-            else if (tag == 11 && bytes > max_feature) max_feature = bytes;
-        }
-    }
-    if (max_in && max_in < 65536) caps->input_report_len = (uint16_t)max_in;
-    if (max_out && max_out < 65536) caps->output_report_len = (uint16_t)max_out;
-    if (max_feature && max_feature < 65536) caps->feature_report_len = (uint16_t)max_feature;
-}
-
-static uint32_t read_report_descriptor(int fd, uint8_t *out, uint32_t out_cap) {
-    int desc_size = 0;
-    if (ioctl(fd, HIDIOCGRDESCSIZE, &desc_size) != 0 || desc_size <= 0) return 0;
-    if ((uint32_t)desc_size > out_cap) desc_size = (int)out_cap;
-    rd_t rd;
-    memset(&rd, 0, sizeof(rd));
-    rd.size = (uint32_t)desc_size;
-    if (ioctl(fd, HIDIOCGRDESC, &rd) != 0) return 0;
-    memcpy(out, rd.value, (uint32_t)desc_size);
-    return (uint32_t)desc_size;
-}
+/* hid_item_u32 / derive_report_lengths / read_report_descriptor live in
+ * shared/ctm_hid.c (see ctm_hid.h). */
 
 static int open_hidraw(const char *path, ctmb_device_caps_t *caps_out) {
     int fd = open(path, O_RDWR | O_NONBLOCK);
@@ -291,7 +125,7 @@ static int open_hidraw(const char *path, ctmb_device_caps_t *caps_out) {
 
 /* Apply one received client message to the hidraw device. Shared by the TCP and
  * ENet paths so behaviour is identical regardless of transport. */
-static void hb_apply_message(hb_transport_t *t, int hfd, const ctmb_header_t *hdr, uint8_t *payload) {
+static void hb_apply_message(ctm_transport_t *t, int hfd, const ctmb_header_t *hdr, uint8_t *payload) {
     switch (hdr->type) {
         case CTMB_MSG_OUTPUT_REPORT: {
             if (hdr->payload_len) {
@@ -310,13 +144,13 @@ static void hb_apply_message(hb_transport_t *t, int hfd, const ctmb_header_t *hd
                 memcpy(rb, payload, report_len);
                 int n = ioctl(hfd, HIDIOCGFEATURE(report_len), rb);
                 if (n >= 0) {
-                    transport_send_msg(t, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
-                                       0, hdr->request_id, rb, (uint32_t)n);
+                    ctm_transport_send_msg(t, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
+                                       hdr->request_id, rb, (uint32_t)n);
                 } else {
                     log_line("HIDIOCGFEATURE failed report=0x%02x len=%u: %s",
                              payload[0], (unsigned)report_len, strerror(errno));
-                    transport_send_msg(t, CTMB_MSG_FEATURE_REPORT, 0,
-                                       0, hdr->request_id, NULL, 0);
+                    ctm_transport_send_msg(t, CTMB_MSG_FEATURE_REPORT, 0,
+                                       hdr->request_id, NULL, 0);
                 }
             }
             break;
@@ -331,8 +165,8 @@ static void hb_apply_message(hb_transport_t *t, int hfd, const ctmb_header_t *hd
                     log_line("HIDIOCSFEATURE failed: %s", strerror(errno));
                 }
             }
-            transport_send_msg(t, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0,
-                               0, hdr->request_id, NULL, 0);
+            ctm_transport_send_msg(t, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0,
+                               hdr->request_id, NULL, 0);
             break;
         }
         default:
@@ -341,12 +175,12 @@ static void hb_apply_message(hb_transport_t *t, int hfd, const ctmb_header_t *hd
     }
 }
 
-static int handle_client(hb_transport_t *t, const char *dev_path) {
+static int handle_client(ctm_transport_t *t, const char *dev_path) {
     ctmb_device_caps_t caps;
     int hfd = open_hidraw(dev_path, &caps);
     if (hfd < 0) {
         log_line("open %s failed: %s", dev_path, strerror(errno));
-        transport_send_msg(t, CTMB_MSG_ERROR, 0, 0, 0, "hidraw open failed", 18);
+        ctm_transport_send_msg(t, CTMB_MSG_ERROR, 0, 0, "hidraw open failed", 18);
         return -1;
     }
     log_line("opened %s vid=%04x pid=%04x bus=%04x name=\"%s\"",
@@ -374,18 +208,17 @@ static int handle_client(hb_transport_t *t, const char *dev_path) {
     }
 
     /* HELLO carries caps plus the real HID report descriptor when available. */
-    if (transport_send_msg(t, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, 0, hello, hello_len) < 0) {
+    if (ctm_transport_send_msg(t, CTMB_MSG_HELLO, CTMB_FLAG_OK, 0, hello, hello_len) < 0) {
         log_line("HELLO send failed: %s", strerror(errno));
         free(hello);
         close(hfd); return -1;
     }
     free(hello);
 
-    uint32_t seq_in = 0;
     uint8_t  buf[MAX_HID_REPORT];
 
     while (!g_stop) {
-        if (t->kind == HB_TRANSPORT_ENET) {
+        if (t->kind == CTM_TRANSPORT_ENET) {
             /* No client fd to poll for ENet: poll the hidraw fd briefly, then
              * service the ENet host (pumps acks/resends + queued outbound and
              * decodes inbound), then drain every decoded message. */
@@ -399,19 +232,19 @@ static int handle_client(hb_transport_t *t, const char *dev_path) {
             if (hp.revents & POLLIN) {
                 ssize_t r = read(hfd, buf, sizeof(buf));
                 if (r > 0) {
-                    if (transport_send_msg(t, CTMB_MSG_INPUT_REPORT, 0, ++seq_in, 0, buf, (uint32_t)r) < 0) break;
+                    if (ctm_transport_send_msg(t, CTMB_MSG_INPUT_REPORT, 0, 0, buf, (uint32_t)r) < 0) break;
                 } else if (r < 0 && errno != EAGAIN && errno != EINTR) {
                     log_line("hidraw read failed: %s", strerror(errno));
                     break;
                 }
             }
-            if (enet_client_service(t->enet, 2) < 0) {
+            if (ctm_transport_service(t, 2) < 0) {
                 log_line("ENet client disconnected");
                 break;
             }
             ctmb_header_t hdr;
             uint8_t *payload = NULL;
-            while (transport_recv_msg(t, &hdr, &payload) == 1) {
+            while (ctm_transport_recv_msg(t, &hdr, &payload) == 1) {
                 hb_apply_message(t, hfd, &hdr, payload);
                 free(payload);
                 payload = NULL;
@@ -430,7 +263,7 @@ static int handle_client(hb_transport_t *t, const char *dev_path) {
         if (fds[0].revents & POLLIN) {
             ssize_t r = read(hfd, buf, sizeof(buf));
             if (r > 0) {
-                if (transport_send_msg(t, CTMB_MSG_INPUT_REPORT, 0, ++seq_in, 0, buf, (uint32_t)r) < 0) break;
+                if (ctm_transport_send_msg(t, CTMB_MSG_INPUT_REPORT, 0, 0, buf, (uint32_t)r) < 0) break;
             } else if (r < 0 && errno != EAGAIN && errno != EINTR) {
                 log_line("hidraw read failed: %s", strerror(errno));
                 break;
@@ -439,7 +272,7 @@ static int handle_client(hb_transport_t *t, const char *dev_path) {
         if (fds[1].revents & POLLIN) {
             ctmb_header_t hdr;
             uint8_t *payload = NULL;
-            int got = transport_recv_msg(t, &hdr, &payload);
+            int got = ctm_transport_recv_msg(t, &hdr, &payload);
             if (got <= 0) { log_line("client closed"); free(payload); break; }
             hb_apply_message(t, hfd, &hdr, payload);
             free(payload);
@@ -536,24 +369,6 @@ static int do_enumerate(void) {
     return 0;
 }
 
-static int dial_out(const char *host, int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_in dest = {0};
-    dest.sin_family = AF_INET;
-    dest.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &dest.sin_addr) <= 0) {
-        fprintf(stderr, "bad host: %s\n", host);
-        close(fd); return -1;
-    }
-    if (connect(fd, (struct sockaddr *)&dest, sizeof(dest)) < 0) {
-        log_line("connect %s:%d failed: %s", host, port, strerror(errno));
-        close(fd); return -1;
-    }
-    set_keepalive(fd);
-    log_line("connected via TCP to %s:%d", host, port);
-    return fd;
-}
 
 int main(int argc, char **argv) {
     const char *dev_path = "/dev/hidraw0";
@@ -626,48 +441,23 @@ int main(int argc, char **argv) {
             log_line("enet_initialize failed; ENet probe disabled, TCP only");
         }
 
+        ctm_transport_t t;
+        ctm_transport_init(&t, enet);
         while (!g_stop) {
-            hb_transport_t t;
-            memset(&t, 0, sizeof(t));
-            int connected = 0;
-
-            /* 1) ENet first, brief timeout. */
-            if (enet && enet_client_connect(enet, host_buf, dial_port, 400) == 0) {
-                t.kind = HB_TRANSPORT_ENET;
-                t.enet = enet;
-                t.fd = -1;
-                connected = 1;
-                log_line("connected via ENet/UDP to %s:%d", host_buf, dial_port);
-            }
-
-            /* 2) Fall back to TCP. */
-            if (!connected) {
-                int fd = dial_out(host_buf, dial_port);
-                if (fd >= 0) {
-                    t.kind = HB_TRANSPORT_TCP;
-                    t.fd = fd;
-                    t.enet = NULL;
-                    connected = 1;
-                    /* dial_out() already logged the TCP connect. */
-                }
-            }
-
-            if (!connected) {
+            /* Continuous ENet->TCP dual-probe; retry with backoff until killed. */
+            if (ctm_transport_connect_once(&t, host_buf, dial_port, 400) != 0) {
                 struct timespec ts = {reconnect_ms / 1000,
                                       (reconnect_ms % 1000) * 1000000L};
                 nanosleep(&ts, NULL);
                 continue;
             }
-
+            log_line("connected via %s to %s:%d",
+                     t.kind == CTM_TRANSPORT_ENET ? "ENet/UDP" : "TCP", host_buf, dial_port);
             handle_client(&t, dev_path);
-
-            if (t.kind == HB_TRANSPORT_ENET) {
-                enet_client_disconnect(enet);
-            } else if (t.fd >= 0) {
-                close(t.fd);
-            }
+            ctm_transport_disconnect(&t);
             log_line("disconnected; retrying in %d ms", reconnect_ms);
         }
+        ctm_transport_destroy(&t);
         if (enet) {
             enet_client_destroy(enet);
             enet_client_global_deinit();
@@ -701,17 +491,16 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             perror("accept"); break;
         }
-        set_keepalive(cli);
         char ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &cli_addr.sin_addr, ip, sizeof(ip));
         log_line("client connected from %s:%u", ip, ntohs(cli_addr.sin_port));
         /* Listen mode is always TCP (the TV app uses --connect dial-out). */
-        hb_transport_t t;
-        memset(&t, 0, sizeof(t));
-        t.kind = HB_TRANSPORT_TCP;
-        t.fd = cli;
+        ctm_transport_t t;
+        ctm_transport_init(&t, NULL);
+        ctm_transport_attach_tcp(&t, cli);
         handle_client(&t, dev_path);
-        close(cli);
+        ctm_transport_disconnect(&t);
+        ctm_transport_destroy(&t);
         log_line("client closed");
     }
     close(srv);

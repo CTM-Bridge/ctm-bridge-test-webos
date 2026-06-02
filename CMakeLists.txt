@@ -8,7 +8,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
-pkg_check_modules(SDL2_TTF REQUIRED SDL2_ttf)
 
 # --- Vendored ENet (github.com/lsalzman/enet v1.3.18) -------------------------
 # Additive ENet/UDP transport. Built as a small static lib and linked into the
@@ -109,56 +108,35 @@ else()
   target_compile_options(ctm_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
 endif()
 
-add_executable(ctm_bridge_test
-  src/main.c
-  src/enet_transport.c
-)
-
 add_executable(ctm_bridge_lvgl_ui
-  src/lvgl_ui.c
-  src/tv_bridge_worker.c
-  src/enet_transport.c
-)
-
-add_executable(ctm_usbipd_webos
-  src/usbip_exporter.c
-)
-
-# USB-HID bridge for the Steam Puck (or any /dev/hidrawN device) over TCP.
-# No SDL, no UI -- pure POSIX. Same ctmb_ protocol as main.c so the Windows
-# side only needs a different physical backend pointing at this listener.
-add_executable(ctm_hidraw_bridge
-  src/hidraw_bridge.c
-  src/enet_transport.c
-)
-target_include_directories(ctm_hidraw_bridge PRIVATE
-  src
-  "${ENET_ROOT}/include"
-)
-target_link_libraries(ctm_hidraw_bridge PRIVATE pthread ctm_enet)
-
-target_include_directories(ctm_bridge_test PRIVATE
-  src
-  ${SDL2_INCLUDE_DIRS}
-  ${SDL2_TTF_INCLUDE_DIRS}
-)
-target_compile_options(ctm_bridge_test PRIVATE
-  ${SDL2_CFLAGS_OTHER}
-  ${SDL2_TTF_CFLAGS_OTHER}
-)
-target_link_directories(ctm_bridge_test PRIVATE
-  ${SDL2_LIBRARY_DIRS}
-  ${SDL2_TTF_LIBRARY_DIRS}
-)
-target_link_libraries(ctm_bridge_test PRIVATE
-  pthread
-  ctm_enet
-  ${SDL2_LIBRARIES}
-  ${SDL2_TTF_LIBRARIES}
+  src/app/ui_app.c
+  src/app/ui_common.c
+  src/app/ui_devices.c
+  src/app/ui_bridge.c
+  src/app/ui_window_common.c
+  src/app/ui_window_generic.c
+  src/app/ui_window_ds4.c
+  src/app/ui_window_ds5.c
+  src/app/ui_window_xbox.c
+  src/app/ui_window_steam_puck.c
+  src/shared/enet_transport.c
+  src/shared/ctm_hid.c
+  src/shared/ctm_transport.c
+  src/controllers/controller_common.c
+  src/controllers/controller_ds5.c
+  src/controllers/controller_ds4.c
+  src/controllers/controller_xbox.c
+  src/controllers/controller_steam_puck.c
+  src/controllers/controller_generic.c
+  src/monitor/ctm_monitor.c
 )
 
 target_include_directories(ctm_bridge_lvgl_ui PRIVATE
   src
+  src/app
+  src/shared
+  src/controllers
+  src/monitor
   ${SDL2_INCLUDE_DIRS}
   "${LVGL_ROOT}"
   "${LVGL_ROOT}/src"
@@ -178,15 +156,11 @@ target_link_libraries(ctm_bridge_lvgl_ui PRIVATE
   ${SDL2_LIBRARIES}
 )
 
-target_link_libraries(ctm_usbipd_webos PRIVATE
-  pthread
-)
-
 install(FILES deploy/webos/appinfo.json DESTINATION .)
 install(FILES "${CMAKE_SOURCE_DIR}/icon.png" DESTINATION . OPTIONAL)
 install(FILES "${CMAKE_SOURCE_DIR}/icon_large.png" DESTINATION . OPTIONAL)
 install(FILES "${CMAKE_SOURCE_DIR}/assets/font.ttf" DESTINATION assets)
-install(TARGETS ctm_bridge_lvgl_ui ctm_usbipd_webos ctm_hidraw_bridge DESTINATION bin)
+install(TARGETS ctm_bridge_lvgl_ui DESTINATION bin)
 
 set(CPACK_PACKAGE_NAME "com.local.ctmbridge")
 set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}_${PROJECT_VERSION}_arm")
