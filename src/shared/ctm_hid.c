@@ -69,6 +69,67 @@ void derive_report_lengths(const uint8_t *desc, uint32_t desc_len, ctmb_device_c
     if (max_feature && max_feature < 65536) caps->feature_report_len = (uint16_t)max_feature;
 }
 
+void ctm_hid_top_usage(const uint8_t *desc, uint32_t desc_len,
+                       uint16_t *usage_page, uint16_t *usage, uint32_t *max_report_bytes) {
+    uint16_t up = 0, us = 0;
+    int have_up = 0, have_us = 0;
+    uint32_t report_size = 0, report_count = 0, report_id = 0, max_bytes = 0;
+    for (uint32_t i = 0; i < desc_len;) {
+        uint8_t b = desc[i++];
+        if (b == 0xfe) {
+            if (i + 2 > desc_len) break;
+            uint8_t long_len = desc[i++];
+            i++; /* long item tag */
+            if (i + long_len > desc_len) break;
+            i += long_len;
+            continue;
+        }
+        uint32_t size_code = b & 0x03;
+        uint32_t item_len = size_code == 3 ? 4 : size_code;
+        uint8_t type = (uint8_t)((b >> 2) & 0x03);
+        uint8_t tag = (uint8_t)((b >> 4) & 0x0f);
+        if (i + item_len > desc_len) break;
+        uint32_t value = hid_item_u32(desc + i, item_len);
+        i += item_len;
+
+        if (type == 1) {                 /* Global */
+            if (tag == 0) { if (!have_up) { up = (uint16_t)value; have_up = 1; } }
+            else if (tag == 7) report_size = value;
+            else if (tag == 8) report_id = value & 0xff;
+            else if (tag == 9) report_count = value;
+        } else if (type == 2) {          /* Local */
+            if (tag == 0 && !have_us) { us = (uint16_t)value; have_us = 1; }
+        } else if (type == 0 && (tag == 8 || tag == 9 || tag == 11)) { /* Main in/out/feature */
+            uint32_t bits = report_size * report_count;
+            uint32_t bytes = (bits + 7) / 8 + (report_id ? 1 : 0);
+            if (bytes > max_bytes) max_bytes = bytes;
+        }
+    }
+    if (usage_page) *usage_page = up;
+    if (usage) *usage = us;
+    if (max_report_bytes) *max_report_bytes = max_bytes;
+}
+
+const char *ctm_hid_usage_label(uint16_t usage_page, uint16_t usage) {
+    if (usage_page >= 0xff00) return "vendor";
+    if (usage_page == 0x01) {
+        switch (usage) {
+            case 0x02: return "mouse";
+            case 0x04: return "joystick";
+            case 0x05: return "gamepad";
+            case 0x06: return "keyboard";
+            case 0x07: return "keypad";
+            case 0x08: return "multiaxis";
+            case 0x80: return "system";
+        }
+        return "desktop";
+    }
+    if (usage_page == 0x0b) return "telephony";
+    if (usage_page == 0x0c) return "consumer";
+    if (usage_page == 0x0d) return "digitizer";
+    return "other";
+}
+
 uint32_t read_report_descriptor(int fd, uint8_t *out, uint32_t out_cap) {
     int desc_size = 0;
     if (ioctl(fd, HIDIOCGRDESCSIZE, &desc_size) != 0 || desc_size <= 0) return 0;

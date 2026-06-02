@@ -275,9 +275,10 @@ static void render_device_list(void)
                 lv_obj_set_style_pad_all(subrow, 0, 0);
 
                 char line[384];
-                snprintf(line, sizeof(line), "d%d  %s  %s",
+                snprintf(line, sizeof(line), "d%d  %s  [%s]  %s",
                          child + 1,
                          dev->hidraw[0] ? dev->hidraw : dev->node,
+                         dev->iface[0] ? dev->iface : "?",
                          dev->name[0] ? dev->name : "HID interface");
                 make_label(subrow, line, 14, 10, row_w - 148,
                            &lv_font_montserrat_14, lv_color_hex(0xb6c5cf));

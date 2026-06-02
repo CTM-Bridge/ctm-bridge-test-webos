@@ -68,6 +68,9 @@ typedef struct {
     char inputs[TEXT_LEN];
     char events[TEXT_LEN];
     int report_descriptor_bytes;
+    uint16_t usage_page;     /* top-level HID usage page (interface class) */
+    uint16_t usage;          /* top-level HID usage */
+    char iface[20];          /* human label, e.g. "vendor 64B" / "keyboard 8B" */
     bool readable;
     bool writable;
 } device_info_t;

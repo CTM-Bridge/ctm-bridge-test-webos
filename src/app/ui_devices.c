@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 
 #include "ui_common.h"
+#include "ctm_hid.h"   /* read_report_descriptor + interface classification */
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -145,6 +146,23 @@ void inspect_hidraw(device_info_t *dev)
         dev->report_descriptor_bytes = desc_size;
     }
 
+    /* Classify the interface from its report descriptor (top-level usage), so
+     * composite devices (Steam Controller: keyboard/mouse/vendor) are legible
+     * and we can pick the gamepad-bearing (vendor) interface. */
+    if (!dev->iface[0]) {
+        uint8_t desc[4096];
+        uint32_t dlen = read_report_descriptor(fd, desc, sizeof(desc));
+        if (dlen) {
+            uint16_t up = 0, us = 0;
+            uint32_t mb = 0;
+            ctm_hid_top_usage(desc, dlen, &up, &us, &mb);
+            dev->usage_page = up;
+            dev->usage = us;
+            snprintf(dev->iface, sizeof(dev->iface), "%s %uB",
+                     ctm_hid_usage_label(up, us), (unsigned)mb);
+        }
+    }
+
     close(fd);
 }
 
@@ -231,9 +249,10 @@ void steam_root_from_phys(const char *phys, char *out, size_t out_len)
 void logical_key_for_device(const device_info_t *dev, char *out, size_t out_len)
 {
     if (is_steam_puck_device(dev)) {
-        char root[TEXT_LEN];
-        steam_root_from_phys(dev->phys, root, sizeof(root));
-        snprintf(out, out_len, "steam:%s:%s:%s", dev->vid, dev->pid, root);
+        /* Group ALL interfaces of the dongle (up to 4 slots x 3 interfaces)
+         * under one logical device, so every hidraw is visible under one
+         * expand instead of splitting by per-interface phys. */
+        snprintf(out, out_len, "steam:%s:%s", dev->vid, dev->pid);
     } else if (dev && !dev->hidraw[0] && dev->usb_busid[0]) {
         snprintf(out, out_len, "usb:%s", dev->usb_busid);
     } else if (dev && !dev->hidraw[0] && dev->inputs[0]) {
@@ -472,7 +491,7 @@ void enumerate_devices(scan_result_t *result)
         closedir(input_dir);
     }
 
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 64; ++i) {
         char hidraw[32];
         char node[64];
         snprintf(hidraw, sizeof(hidraw), "hidraw%d", i);
