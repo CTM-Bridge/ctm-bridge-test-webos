@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 
 #include "ui_common.h"
+#include "ctm_bridge_protocol.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -366,6 +367,7 @@ const char *bridge_kind_for_item(const logical_device_t *item)
         (strcmp(item->pid, "09cc") == 0 || strcmp(item->pid, "05c4") == 0)) return "ds4";
     if (strcmp(item->vid, "045e") == 0 &&
         (is_xbox_pid(item->pid) || contains_ci(item->name, "xbox"))) return "xbox";
+    if (strcmp(item->vid, "28de") == 0 && strcmp(item->pid, "1304") == 0) return "puck";
     return "hid";
 }
 
@@ -385,6 +387,41 @@ void node_session_key(const logical_device_t *item, int scan_index, char *out, s
  * node, plug it in, and register the session under session_key. Shared by the
  * whole-device plug (plug_in_item) and the per-interface plug (plug_in_node).
  * When: any Plug button. */
+/* Serialize the cached puck enumeration (g_puck_enum) into a CTMB_MSG_ENUM
+ * payload: [ctmb_enum_info_t][descriptors blob][ per iface: ctmb_enum_iface_t +
+ * report_desc ]. Caller frees. NULL if no valid enumeration. */
+static uint8_t *build_puck_enum_payload(int *out_len)
+{
+    if (!g_puck_enum.valid) return NULL;
+    int size = (int)sizeof(ctmb_enum_info_t) + g_puck_enum.descriptors_len;
+    for (int i = 0; i < g_puck_enum.if_count; ++i) {
+        size += (int)sizeof(ctmb_enum_iface_t) + g_puck_enum.ifs[i].rdesc_len;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)size);
+    if (!buf) return NULL;
+    int off = 0;
+    ctmb_enum_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.descriptors_len = (uint16_t)g_puck_enum.descriptors_len;
+    info.iface_count = (uint8_t)g_puck_enum.if_count;
+    info.full_speed = 1;   /* the puck is full-speed (speed=12) */
+    memcpy(buf + off, &info, sizeof(info)); off += (int)sizeof(info);
+    memcpy(buf + off, g_puck_enum.descriptors, (size_t)g_puck_enum.descriptors_len);
+    off += g_puck_enum.descriptors_len;
+    for (int i = 0; i < g_puck_enum.if_count; ++i) {
+        ctmb_enum_iface_t ie;
+        memset(&ie, 0, sizeof(ie));
+        ie.interface_number = (uint8_t)g_puck_enum.ifs[i].num;
+        ie.iface_class = (uint8_t)strtol(g_puck_enum.ifs[i].cls, NULL, 16);
+        ie.report_desc_len = (uint16_t)g_puck_enum.ifs[i].rdesc_len;
+        memcpy(buf + off, &ie, sizeof(ie)); off += (int)sizeof(ie);
+        memcpy(buf + off, g_puck_enum.ifs[i].rdesc, (size_t)g_puck_enum.ifs[i].rdesc_len);
+        off += g_puck_enum.ifs[i].rdesc_len;
+    }
+    *out_len = off;
+    return buf;
+}
+
 static bool plug_in_scan_index(logical_device_t *item, int scan_index, const char *session_key)
 {
     if (!item || scan_index < 0 || scan_index >= g_scan.count) {
@@ -429,6 +466,17 @@ static bool plug_in_scan_index(logical_device_t *item, int scan_index, const cha
     tv_bridge_worker_settings_t *settings = settings_for_item(item);
     if (settings) {
         ctm_controller_set_settings(controller, settings);
+    }
+    /* Composite (puck): forward the cached USB enumeration so the host builds the
+     * full composite device from the puck's own descriptors (Stage 2). */
+    if (strcmp(kind, "puck") == 0 && g_puck_enum.valid) {
+        int elen = 0;
+        uint8_t *epl = build_puck_enum_payload(&elen);
+        if (epl) {
+            ctm_controller_set_enum_payload(controller, epl, elen);
+            free(epl);
+            log_append("forwarding puck enumeration to host (%d bytes)", elen);
+        }
     }
     if (ctm_controller_plug_in(controller, g_agent_host, port) != 0) {
         log_append("controller plug-in failed");

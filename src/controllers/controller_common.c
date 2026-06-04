@@ -57,6 +57,18 @@ struct hidraw_devinfo { unsigned int bustype; short vendor; short product; };
 typedef struct { uint8_t data[MAX_REPORT]; size_t len; } queued_report_t;
 typedef struct { int fd; char path[64]; } evdev_grab_t;
 
+/* Composite (puck): one forwarded sibling HID interface. The primary is c->hid_fd;
+ * comp[] are the rest. Each input report is tagged with the interface's IN endpoint. */
+typedef struct {
+    ctm_controller_t *c;
+    int fd;
+    uint8_t in_ep;
+    uint8_t out_ep;
+    uint8_t iface;
+    pthread_t thread;
+    int started;
+} comp_iface_t;
+
 struct ctm_controller {
     const ctm_controller_ops_t *ops;
     ctm_controller_dev_t dev;
@@ -94,6 +106,15 @@ struct ctm_controller {
     volatile unsigned long st_reports_in;
     volatile unsigned long st_reports_out;
     char st_last_event[96];
+
+    uint8_t *enum_payload;           /* composite: forwarded enumeration (CTMB_MSG_ENUM) */
+    int enum_payload_len;
+    comp_iface_t comp[15];           /* composite: the non-primary HID interfaces */
+    int comp_count;
+    uint8_t primary_in_ep;           /* the primary hidraw's IN endpoint (input tag) */
+    uint8_t primary_out_ep;          /* the primary hidraw's OUT endpoint (output route) */
+    uint8_t primary_iface;           /* the primary hidraw's USB interface number */
+    volatile int comp_run;           /* gates the sibling reader threads */
 };
 
 /* ENet is process-global; init once for all controllers, never deinit. */
@@ -407,6 +428,18 @@ static int hid_write_report(ctm_controller_t *c, const uint8_t *data, size_t len
     return -1;
 }
 
+/* Composite: write a report verbatim to a specific sibling fd (no output-setting
+ * patching -- the composite is an identity passthrough). */
+static int hid_write_fd_raw(ctm_controller_t *c, int fd, const uint8_t *data, size_t len)
+{
+    if (!c || fd < 0 || !data || len == 0 || len > MAX_REPORT) return -1;
+    pthread_mutex_lock(&c->hid_mutex);
+    ssize_t n = write(fd, data, len);
+    pthread_mutex_unlock(&c->hid_mutex);
+    if (n == (ssize_t)len) { c->st_reports_out++; return 0; }
+    return -1;
+}
+
 /* Flush queued paced reports as their schedule comes due. When: top of every
  * session-loop tick. */
 static void drain_paced(ctm_controller_t *c, queued_report_t *q, int *head, int *count,
@@ -431,6 +464,156 @@ static void drain_paced(ctm_controller_t *c, queued_report_t *q, int *head, int 
 /* Reader thread body: blocking-read hidraw input and forward it to the
  * transport. When: one per live session, started by run_session, stopped via
  * the wake pipe. */
+/* --- Composite (puck): forward every HID interface ------------------------- */
+
+/* Resolve the USB device dir (the one holding idVendor) for vid/pid via the
+ * reliable /sys/class/input path -- the /sys/class/hidraw realpath is FLAKY in
+ * the dev-mode jail, so the composite open must not depend on it. Mirrors
+ * grab_matching_evdev / puck_usb_device_dir. 0 on success. */
+static int resolve_usb_device_dir(unsigned int vid, unsigned int pid, char *out, size_t out_len)
+{
+    DIR *d = opendir("/sys/class/input");
+    if (!d) return -1;
+    struct dirent *e; int rc = -1;
+    while ((e = readdir(d)) != NULL && rc != 0) {
+        if (strncmp(e->d_name, "input", 5) != 0) continue;
+        char attr[256], v[32] = {0}, p[32] = {0};
+        snprintf(attr, sizeof(attr), "/sys/class/input/%s/id/vendor", e->d_name);
+        read_text_file(attr, v, sizeof(v));
+        snprintf(attr, sizeof(attr), "/sys/class/input/%s/id/product", e->d_name);
+        read_text_file(attr, p, sizeof(p));
+        if (!hex_equals(v, vid) || !hex_equals(p, pid)) continue;
+        char link[256], real[1024];
+        snprintf(link, sizeof(link), "/sys/class/input/%s/device", e->d_name);
+        if (!realpath(link, real)) continue;
+        while (real[0]) {                       /* walk up to the USB device dir */
+            char idf[1100];
+            snprintf(idf, sizeof(idf), "%s/idVendor", real);
+            if (access(idf, F_OK) == 0) { snprintf(out, out_len, "%s", real); rc = 0; break; }
+            char *s = strrchr(real, '/'); if (!s || s == real) break; *s = '\0';
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+/* Read the IN (0x80 set) and OUT (0x80 clear) endpoint addresses of a USB
+ * interface dir from its ep_* children. Leaves either at 0 if absent. */
+static void iface_endpoints(const char *ifdir, uint8_t *in_ep, uint8_t *out_ep)
+{
+    DIR *d = opendir(ifdir); if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "ep_", 3) != 0) continue;
+        char epf[1200], val[16] = {0};
+        snprintf(epf, sizeof(epf), "%s/%s/bEndpointAddress", ifdir, e->d_name);
+        if (read_text_file(epf, val, sizeof(val)) != 0) continue;
+        unsigned int a = (unsigned int)strtoul(val, NULL, 16);
+        if (a & 0x80u) { if (in_ep && *in_ep == 0) *in_ep = (uint8_t)a; }
+        else { if (out_ep && *out_ep == 0) *out_ep = (uint8_t)a; }
+    }
+    closedir(d);
+}
+
+/* Find /dev/hidrawN under a USB interface dir (ifdir/<hid>/hidraw/hidrawN). */
+static int find_hidraw_under(const char *ifdir, char *out, size_t outlen)
+{
+    DIR *d = opendir(ifdir); if (!d) return -1;
+    struct dirent *e; int rc = -1;
+    while ((e = readdir(d)) != NULL && rc != 0) {
+        if (e->d_name[0] == '.') continue;
+        char hp[1200]; snprintf(hp, sizeof(hp), "%s/%s/hidraw", ifdir, e->d_name);
+        DIR *h = opendir(hp);
+        if (h) {
+            struct dirent *he;
+            while ((he = readdir(h)) != NULL) {
+                if (strncmp(he->d_name, "hidraw", 6) == 0) {
+                    snprintf(out, outlen, "/dev/%s", he->d_name); rc = 0; break;
+                }
+            }
+            closedir(h);
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+/* Open every class-03 HID interface of the puck's USB device R/W (the siblings),
+ * and record the primary's (c->dev.path) endpoints + interface number -- all via
+ * the reliable /sys/class/input resolution (no flaky /sys/class/hidraw realpath).
+ * The primary is NOT added to comp[]; its endpoints go to c->primary_*.
+ * When: run_session start, for composite controllers (the puck). */
+static void open_composite_siblings(ctm_controller_t *c)
+{
+    char usbdir[512];
+    if (resolve_usb_device_dir(c->vid_num, c->pid_num, usbdir, sizeof(usbdir)) != 0) {
+        ctl_log(c, "composite: USB device dir unresolved vid=%04x pid=%04x",
+                c->vid_num, c->pid_num);
+        return;
+    }
+    const char *base = strrchr(usbdir, '/'); base = base ? base + 1 : usbdir;
+    size_t blen = strlen(base);
+    DIR *d = opendir(usbdir); if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && c->comp_count < 15) {
+        if (strncmp(e->d_name, base, blen) != 0 || e->d_name[blen] != ':') continue;
+        char ifdir[1024], clsf[1100], cls[8] = {0};
+        snprintf(ifdir, sizeof(ifdir), "%s/%s", usbdir, e->d_name);
+        snprintf(clsf, sizeof(clsf), "%s/bInterfaceClass", ifdir);
+        if (read_text_file(clsf, cls, sizeof(cls)) != 0 || strcmp(cls, "03") != 0) continue;
+        char hidpath[64];
+        if (find_hidraw_under(ifdir, hidpath, sizeof(hidpath)) != 0) continue;
+        uint8_t in_ep = 0, out_ep = 0, iface = 0xff;
+        char numf[1100], num[8] = {0};
+        snprintf(numf, sizeof(numf), "%s/bInterfaceNumber", ifdir);
+        if (read_text_file(numf, num, sizeof(num)) == 0) iface = (uint8_t)strtoul(num, NULL, 16);
+        iface_endpoints(ifdir, &in_ep, &out_ep);
+        if (strcmp(hidpath, c->dev.path) == 0) {            /* the primary */
+            c->primary_in_ep = in_ep; c->primary_out_ep = out_ep; c->primary_iface = iface;
+            ctl_log(c, "composite primary %s if=%u in_ep=0x%02x out_ep=0x%02x",
+                    hidpath, iface, in_ep, out_ep);
+            continue;
+        }
+        int fd = open(hidpath, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) fd = open(hidpath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        comp_iface_t *ci = &c->comp[c->comp_count++];
+        ci->c = c; ci->fd = fd; ci->started = 0;
+        ci->in_ep = in_ep; ci->out_ep = out_ep; ci->iface = iface;
+        ctl_log(c, "composite sibling %s if=%u in_ep=0x%02x out_ep=0x%02x",
+                hidpath, iface, in_ep, out_ep);
+    }
+    closedir(d);
+}
+
+/* Sibling reader: poll one interface's hidraw, forward input tagged with its IN
+ * endpoint. When: one thread per sibling, while comp_run. */
+static void *composite_reader_main(void *arg)
+{
+    comp_iface_t *ci = (comp_iface_t *)arg;
+    ctm_controller_t *c = ci->c;
+    while (c->comp_run && !c->stop) {
+        struct pollfd pfd; pfd.fd = ci->fd; pfd.events = POLLIN; pfd.revents = 0;
+        int pr = poll(&pfd, 1, 50);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (!(pfd.revents & POLLIN)) continue;
+        for (;;) {
+            uint8_t buf[MAX_REPORT];
+            ssize_t n = read(ci->fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (c_send(c, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, ci->in_ep, buf, (size_t)n) != 0) break;
+                c->st_reports_in++;
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            break;
+        }
+    }
+    return NULL;
+}
+
 static void *input_thread_main(void *arg)
 {
     ctm_controller_t *c = (ctm_controller_t *)arg;
@@ -448,7 +631,7 @@ static void *input_thread_main(void *arg)
             uint8_t buf[MAX_REPORT];
             ssize_t n = read(c->hid_fd, buf, sizeof(buf));
             if (n > 0) {
-                if (c_send(c, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, 0, buf, (size_t)n) != 0) {
+                if (c_send(c, CTMB_MSG_INPUT_REPORT, CTMB_FLAG_OK, c->primary_in_ep, buf, (size_t)n) != 0) {
                     c->stop = 1;
                     break;
                 }
@@ -491,7 +674,19 @@ static void handle_message(ctm_controller_t *c, ctmb_host_config_t *host_cfg,
                            const ctmb_header_t *h, uint8_t *payload)
 {
     if (h->type == CTMB_MSG_OUTPUT_REPORT) {
-        if (should_pace(host_cfg, h, payload, h->payload_len)) {
+        if (c->ops && c->ops->composite) {
+            /* Route the host's OUT write to the interface that owns the OUT
+             * endpoint it addressed (request_id = endpoint). Verbatim; pacing is
+             * a BT-audio concern that does not apply to the composite puck. */
+            int fd = c->hid_fd;
+            uint8_t ep = (uint8_t)h->request_id;
+            if (ep != 0 && ep != c->primary_out_ep) {
+                for (int i = 0; i < c->comp_count; ++i) {
+                    if (c->comp[i].out_ep == ep) { fd = c->comp[i].fd; break; }
+                }
+            }
+            (void)hid_write_fd_raw(c, fd, payload, h->payload_len);
+        } else if (should_pace(host_cfg, h, payload, h->payload_len)) {
             queue_paced(paced_q, paced_head, paced_count, payload, h->payload_len);
         } else {
             (void)hid_write_report(c, payload, h->payload_len);
@@ -530,6 +725,13 @@ static int handshake(ctm_controller_t *c, const ctmb_device_caps_t *caps,
                      const uint8_t *report_desc, uint32_t report_desc_len,
                      ctmb_host_config_t *host_cfg)
 {
+    /* Composite (puck): forward the captured enumeration verbatim BEFORE HELLO so
+     * the host can build the composite device from it. Identity passthrough. */
+    if (c->enum_payload && c->enum_payload_len > 0 &&
+        c_send(c, CTMB_MSG_ENUM, CTMB_FLAG_OK, 0, c->enum_payload, (size_t)c->enum_payload_len) != 0) {
+        ctl_log(c, "ENUM send failed");
+        return -1;
+    }
     if (send_hello(c, caps, report_desc, report_desc_len) != 0) {
         ctl_log(c, "HELLO failed");
         return -1;
@@ -584,12 +786,28 @@ static void run_session(ctm_controller_t *c, const ctmb_device_caps_t *caps,
 
     { uint8_t drain[64]; while (read(c->wake_pipe[0], drain, sizeof(drain)) > 0) { /* discard */ } }
 
+    /* Composite: open siblings + resolve the primary endpoints BEFORE the input
+     * thread starts (it tags primary input with c->primary_in_ep). */
+    if (c->ops->composite) open_composite_siblings(c);
+
     c->input_thread_started = 0;
     if (pthread_create(&c->input_thread, NULL, input_thread_main, c) == 0) {
         c->input_thread_started = 1;
     } else {
         ctl_log(c, "input thread failed errno=%d", errno);
+        for (int i = 0; i < c->comp_count; ++i)
+            if (c->comp[i].fd >= 0) { close(c->comp[i].fd); c->comp[i].fd = -1; }
+        c->comp_count = 0;
         return;
+    }
+    c->comp_run = 1;
+    if (c->ops->composite) {
+        for (int i = 0; i < c->comp_count; ++i) {
+            if (pthread_create(&c->comp[i].thread, NULL, composite_reader_main, &c->comp[i]) == 0)
+                c->comp[i].started = 1;
+        }
+        if (c->comp_count > 0)
+            ctl_log(c, "composite: forwarding %d sibling interface(s)", c->comp_count);
     }
     ctl_log(c, "active host=%s port=%d path=%s product=%s transport=%s",
          c->host, c->port, c->dev.path, caps->product,
@@ -649,11 +867,17 @@ static void run_session(ctm_controller_t *c, const ctmb_device_caps_t *caps,
     c->st_connected = 0;
     pthread_mutex_unlock(&c->status_mutex);
 
+    c->comp_run = 0;
     if (c->wake_pipe[1] >= 0) (void)write(c->wake_pipe[1], "x", 1);
     if (c->input_thread_started) {
         pthread_join(c->input_thread, NULL);
         c->input_thread_started = 0;
     }
+    for (int i = 0; i < c->comp_count; ++i) {
+        if (c->comp[i].started) pthread_join(c->comp[i].thread, NULL);
+        if (c->comp[i].fd >= 0) { close(c->comp[i].fd); c->comp[i].fd = -1; }
+    }
+    c->comp_count = 0;
 }
 
 /* Session thread body: open HID + wake pipe once, then the dual-probe
@@ -672,6 +896,8 @@ static void *session_main(void *arg)
         c->stop = 1;
         return NULL;
     }
+    /* Composite primary endpoints are resolved in open_composite_siblings()
+     * (reliable /sys/class/input path), at run_session start. */
     if (pipe(c->wake_pipe) != 0) {
         ctl_log(c, "wake pipe failed errno=%d", errno);
         c->stop = 1;
@@ -740,6 +966,23 @@ static void open_log(ctm_controller_t *c)
 /* Start bridging: open log, bring up ENet + transport, launch the session
  * thread. Returns once the thread is started (connect happens async). When: the
  * user clicks Plug in. */
+/* Composite: hand the controller the forwarded enumeration payload (CTMB_MSG_ENUM),
+ * which handshake sends verbatim before HELLO. Copies the bytes. When: app plug-in. */
+void ctm_controller_set_enum_payload(ctm_controller_t *c, const uint8_t *payload, int len)
+{
+    if (!c) return;
+    free(c->enum_payload);
+    c->enum_payload = NULL;
+    c->enum_payload_len = 0;
+    if (payload && len > 0) {
+        c->enum_payload = (uint8_t *)malloc((size_t)len);
+        if (c->enum_payload) {
+            memcpy(c->enum_payload, payload, (size_t)len);
+            c->enum_payload_len = len;
+        }
+    }
+}
+
 int ctm_controller_plug_in(ctm_controller_t *c, const char *host, int port)
 {
     if (!c || !host || !host[0] || port <= 0) return -1;
@@ -832,6 +1075,7 @@ void ctm_controller_destroy(ctm_controller_t *c)
     pthread_mutex_destroy(&c->hid_mutex);
     pthread_mutex_destroy(&c->settings_mutex);
     pthread_mutex_destroy(&c->status_mutex);
+    free(c->enum_payload);
     free(c);
 }
 

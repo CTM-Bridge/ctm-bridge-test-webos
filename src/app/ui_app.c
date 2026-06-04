@@ -143,41 +143,52 @@ static void expand_button_cb(lv_event_t *event)
     update_details();
 }
 
-/* Plug/unplug ONE chosen hidraw interface (sub-row button). Lets you pick
- * exactly which interface of a composite device to bridge — e.g. find the
- * Steam Controller's gamepad interface when the first-hidraw default lands on
- * its keyboard/mouse interface. user_data encodes logical*1000 + child. */
-static void sub_plug_button_cb(lv_event_t *event)
+/* Puck expanded-view activity watch ----------------------------------------
+ * Show connected/idle per controller slot from hidraw traffic alone (no byte
+ * parsing -> the TV stays blind). The interface set comes from the puck's USB
+ * device-dir walk (resolved via /sys/class/input -> /sys/devices; never the
+ * flaky /sys/class/hidraw realpath, never /sys/bus). Watch only while the puck
+ * row is expanded; release the fds when it collapses or gets bridged. */
+
+static void puck_watch_close(void)
 {
-    int enc = (int)(intptr_t)lv_event_get_user_data(event);
-    int li = enc / 1000;
-    int ci = enc % 1000;
-    if (li < 0 || li >= g_devices.count) {
-        return;
+    for (int i = 0; i < g_puck_slot_count; ++i) {
+        if (g_puck_slots[i].fd >= 0) close(g_puck_slots[i].fd);
     }
-    logical_device_t *item = &g_devices.items[li];
-    if (ci < 0 || ci >= item->device_count) {
-        return;
-    }
-    int scan_index = item->device_indices[ci];
-    if (scan_index < 0 || scan_index >= g_scan.count) {
-        return;
-    }
+    g_puck_slot_count = 0;
+    g_puck_watch_key[0] = '\0';
+    g_puck_watch_plugged = false;
+}
 
-    char nkey[96];
-    node_session_key(item, scan_index, nkey, sizeof(nkey));
-    if (session_index_for_key(nkey) >= 0) {
-        stop_session(nkey);
-        log_append("node plug out: %s", g_scan.devices[scan_index].hidraw);
-    } else if (!plug_in_node(item, scan_index)) {
-        update_details();
+/* (Re)build the slot watch for the puck `item`: one entry per HID interface
+ * (Controllers 0-3 + Service) from the USB device-dir walk, in interface order;
+ * open each hidraw read-only/non-blocking unless the puck is bridged (then the
+ * controller layer owns them). Re-syncs on key or plugged change. */
+static void puck_watch_open(const logical_device_t *item)
+{
+    if (!item) return;
+    if (strcmp(g_puck_watch_key, item->key) == 0 &&
+        g_puck_watch_plugged == item->plugged) {
         return;
     }
+    puck_watch_close();
+    g_puck_watch_plugged = item->plugged;
 
-    g_selected_index = li;
-    snprintf(g_selected_key, sizeof(g_selected_key), "%s", item->key);
-    render_device_list();
-    update_details();
+    char usbdir[PATH_MAX];
+    if (puck_usb_device_dir(item->vid, item->pid, usbdir, sizeof(usbdir)) == 0) {
+        puck_if_t ifs[16];
+        int nif = puck_enumerate_ifaces(usbdir, ifs, 16);
+        for (int i = 0; i < nif && g_puck_slot_count < 8; ++i) {
+            if (strncmp(ifs[i].cls, "03", 2) != 0 || !ifs[i].node[0]) continue;  /* HID only */
+            puck_slot_t *slot = &g_puck_slots[g_puck_slot_count++];
+            memset(slot, 0, sizeof(*slot));
+            snprintf(slot->node, sizeof(slot->node), "%s", ifs[i].node);
+            slot->iface = ifs[i].num;
+            slot->fd = item->plugged ? -1
+                                     : open(slot->node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        }
+    }
+    snprintf(g_puck_watch_key, sizeof(g_puck_watch_key), "%s", item->key);
 }
 
 static void render_device_list(void)
@@ -258,12 +269,13 @@ static void render_device_list(void)
         y += row_h + gap;
 
         if (expanded) {
-            for (int child = 0; child < item->device_count; ++child) {
-                int scan_index = item->device_indices[child];
-                if (scan_index < 0 || scan_index >= g_scan.count) {
-                    continue;
-                }
-                const device_info_t *dev = &g_scan.devices[scan_index];
+            /* Puck (the only expandable device): read-only slot rows —
+             * Controller 0-3 + Service — each showing its hidraw and whether it
+             * currently has traffic. No per-row plug; the global Plug above
+             * bridges the whole composite. */
+            puck_watch_open(item);
+            for (int s = 0; s < g_puck_slot_count; ++s) {
+                puck_slot_t *slot = &g_puck_slots[s];
                 lv_obj_t *subrow = lv_obj_create(g_device_list);
                 lv_obj_set_pos(subrow, 28, y);
                 lv_obj_set_size(subrow, row_w - 28, child_h);
@@ -274,38 +286,35 @@ static void render_device_list(void)
                 lv_obj_set_style_bg_color(subrow, lv_color_hex(0x111a21), 0);
                 lv_obj_set_style_pad_all(subrow, 0, 0);
 
-                char line[384];
-                snprintf(line, sizeof(line), "d%d  %s  [%s]  %s",
-                         child + 1,
-                         dev->hidraw[0] ? dev->hidraw : dev->node,
-                         dev->iface[0] ? dev->iface : "?",
-                         dev->name[0] ? dev->name : "HID interface");
-                make_label(subrow, line, 14, 10, row_w - 148,
+                char tag[32];
+                if (slot->iface >= 2 && slot->iface <= 5) {
+                    snprintf(tag, sizeof(tag), "Controller %d", slot->iface - 2);
+                } else if (slot->iface == 6) {
+                    snprintf(tag, sizeof(tag), "Service");
+                } else {
+                    snprintf(tag, sizeof(tag), "Interface %d", slot->iface);
+                }
+                char line[160];
+                snprintf(line, sizeof(line), "%s   %s", tag, slot->node);
+                make_label(subrow, line, 14, 10, row_w - 168,
                            &lv_font_montserrat_14, lv_color_hex(0xb6c5cf));
 
-                /* Per-interface Plug button: bridge exactly this hidraw. Plug
-                 * state = whether a session exists for this node's key. */
-                char nkey[96];
-                node_session_key(item, scan_index, nkey, sizeof(nkey));
-                bool node_plugged = session_index_for_key(nkey) >= 0;
-                lv_obj_t *sub_btn = lv_btn_create(subrow);
-                lv_obj_set_size(sub_btn, 96, 28);
-                lv_obj_align(sub_btn, LV_ALIGN_RIGHT_MID, -6, 0);
-                lv_obj_set_style_radius(sub_btn, 6, 0);
-                lv_obj_set_style_bg_color(sub_btn, node_plugged ? lv_color_hex(0x7f1d1d) : lv_color_hex(0x0f766e), 0);
-                lv_obj_set_style_bg_color(sub_btn, node_plugged ? lv_color_hex(0x991b1b) : lv_color_hex(0x0d9488), LV_STATE_PRESSED);
-                lv_obj_add_event_cb(sub_btn, sub_plug_button_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(i * 1000 + child));
-                if (lv_group_get_default()) {
-                    lv_group_add_obj(lv_group_get_default(), sub_btn);
-                }
-                lv_obj_t *sub_btn_label = lv_label_create(sub_btn);
-                lv_label_set_text(sub_btn_label, node_plugged ? "Plug out" : "Plug in");
-                lv_obj_set_style_text_font(sub_btn_label, &lv_font_montserrat_14, 0);
-                lv_obj_center(sub_btn_label);
+                lv_obj_t *st = lv_label_create(subrow);   /* filled by status_timer_cb */
+                lv_label_set_text(st, "...");
+                lv_obj_set_style_text_font(st, &lv_font_montserrat_14, 0);
+                lv_obj_set_style_text_color(st, lv_color_hex(0xc7d4dc), 0);
+                lv_obj_align(st, LV_ALIGN_RIGHT_MID, -10, 0);
+                slot->status = st;
+
                 y += child_h + 4;
             }
             y += gap;
         }
+    }
+
+    /* Stop watching the puck's slots once its row is no longer expanded. */
+    if (g_puck_watch_key[0] && !expand_key_is_set(g_puck_watch_key)) {
+        puck_watch_close();
     }
 }
 
@@ -314,6 +323,20 @@ static void refresh_devices(void)
     enumerate_devices(&g_scan);
     build_logical_devices(&g_scan, &g_devices);
     publish_bt_macs();
+
+    /* Stage 1: capture the puck's USB enumeration once, at physical presence,
+     * so it's cached and ready before any bridge Plug in. */
+    {
+        bool puck_present = false;
+        for (int i = 0; i < g_devices.count; ++i) {
+            if (strcmp(bridge_kind_for_item(&g_devices.items[i]), "puck") == 0) {
+                puck_enum_capture(g_devices.items[i].vid, g_devices.items[i].pid);
+                puck_present = true;
+                break;
+            }
+        }
+        if (!puck_present) g_puck_enum.valid = 0;
+    }
 
     int selected = -1;
     if (g_selected_key[0]) {
@@ -744,6 +767,38 @@ static void monitor_poll_timer_cb(lv_timer_t *timer)
 static void status_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
+
+    /* Puck expanded view: drain each watched slot hidraw for traffic and show
+     * connected / none from activity alone (no byte interpretation). Runs every
+     * tick regardless of selection so the slots stay live while expanded. */
+    if (g_puck_slot_count > 0) {
+        struct timespec pts;
+        clock_gettime(CLOCK_MONOTONIC, &pts);
+        uint64_t now_ms = (uint64_t)pts.tv_sec * 1000ull + (uint64_t)pts.tv_nsec / 1000000ull;
+        for (int s = 0; s < g_puck_slot_count; ++s) {
+            puck_slot_t *slot = &g_puck_slots[s];
+            if (slot->fd >= 0) {
+                uint8_t buf[256];
+                while (read(slot->fd, buf, sizeof(buf)) > 0) slot->last_ms = now_ms;
+            }
+            if (!slot->status) continue;
+            const char *txt;
+            uint32_t col;
+            if (slot->fd < 0) {
+                txt = g_puck_watch_plugged ? "bridging" : "off";
+                col = 0x7f8c98;
+            } else if (now_ms - slot->last_ms < 2000) {
+                txt = LV_SYMBOL_OK " connected";
+                col = 0x4ade80;
+            } else {
+                txt = "no controller";
+                col = 0x7f8c98;
+            }
+            lv_obj_set_style_text_color(slot->status, lv_color_hex(col), 0);
+            lv_label_set_text(slot->status, txt);
+        }
+    }
+
     if (!g_detail_status_label) {
         return;
     }

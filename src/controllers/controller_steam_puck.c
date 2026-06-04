@@ -22,4 +22,5 @@ const ctm_controller_ops_t ctm_controller_steam_puck_ops = {
     .on_plug_init = NULL,   /* STAGE 2: SET_SETTINGS lizard-mode exit */
     .patch_output = NULL,
     .set_settings = NULL,
+    .composite = true,   /* forward all 7 interfaces; host builds the composite */
 };

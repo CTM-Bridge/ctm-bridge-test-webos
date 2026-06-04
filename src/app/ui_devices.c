@@ -381,6 +381,203 @@ void build_logical_devices(const scan_result_t *scan, logical_result_t *logical)
     }
 }
 
+/* --- Steam Puck USB-interface enumeration (shared by the list + detail) -----
+ * Resolve the puck's USB device dir and enumerate its interfaces straight from
+ * sysfs, so both the expanded list and the detail panel see the FULL set —
+ * including the CDC interfaces and the input-less Service interface a
+ * /sys/class/input scan can't reach. Paths are derived (host controller varies:
+ * xhci/vhci); never hardcoded, never via /sys/bus (absent in the jail). */
+
+/* The /dev node for a USB interface dir: a hidraw (HID) or ttyACMx (CDC). */
+static void iface_node(const char *ifdir, char *out, size_t outlen)
+{
+    out[0] = '\0';
+    DIR *d = opendir(ifdir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && out[0] == '\0') {
+        if (e->d_name[0] == '.') continue;
+        if (strncmp(e->d_name, "ttyACM", 6) == 0) {
+            snprintf(out, outlen, "/dev/%s", e->d_name);
+            break;
+        }
+        if (strcmp(e->d_name, "tty") == 0) {
+            char tdir[PATH_MAX];
+            snprintf(tdir, sizeof(tdir), "%s/tty", ifdir);
+            DIR *t = opendir(tdir);
+            if (t) {
+                struct dirent *te;
+                while ((te = readdir(t)) != NULL) {
+                    if (te->d_name[0] == '.') continue;
+                    snprintf(out, outlen, "/dev/%s", te->d_name);
+                    break;
+                }
+                closedir(t);
+            }
+            continue;
+        }
+        char hdir[PATH_MAX];
+        snprintf(hdir, sizeof(hdir), "%s/%s/hidraw", ifdir, e->d_name);
+        DIR *h = opendir(hdir);
+        if (h) {
+            struct dirent *he;
+            while ((he = readdir(h)) != NULL) {
+                if (strncmp(he->d_name, "hidraw", 6) == 0) {
+                    snprintf(out, outlen, "/dev/%s", he->d_name);
+                    break;
+                }
+            }
+            closedir(h);
+        }
+    }
+    closedir(d);
+}
+
+int puck_usb_device_dir(const char *vid, const char *pid, char *out, size_t out_len)
+{
+    DIR *d = opendir("/sys/class/input");
+    if (!d) return -1;
+    struct dirent *e;
+    int rc = -1;
+    while ((e = readdir(d)) != NULL && rc != 0) {
+        if (strncmp(e->d_name, "input", 5) != 0) continue;
+        char attr[PATH_MAX], v[16] = {0}, p[16] = {0};
+        snprintf(attr, sizeof(attr), "/sys/class/input/%s/id/vendor", e->d_name);
+        read_text_file(attr, v, sizeof(v));
+        snprintf(attr, sizeof(attr), "/sys/class/input/%s/id/product", e->d_name);
+        read_text_file(attr, p, sizeof(p));
+        if (strcmp(v, vid) != 0 || strcmp(p, pid) != 0) continue;
+        char link[PATH_MAX], real[PATH_MAX];
+        snprintf(link, sizeof(link), "/sys/class/input/%s/device", e->d_name);
+        if (!realpath(link, real)) continue;
+        while (real[0]) {                       /* walk up to the USB device dir (has idVendor) */
+            char idf[PATH_MAX];
+            struct stat st;
+            snprintf(idf, sizeof(idf), "%s/idVendor", real);
+            if (stat(idf, &st) == 0) {
+                snprintf(out, out_len, "%s", real);
+                rc = 0;
+                break;
+            }
+            char *s = strrchr(real, '/');
+            if (!s || s == real) break;
+            *s = '\0';
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+int puck_enumerate_ifaces(const char *usbdir, puck_if_t *out, int max)
+{
+    const char *base = strrchr(usbdir, '/');
+    base = base ? base + 1 : usbdir;
+    size_t blen = strlen(base);
+    int n = 0;
+    DIR *d = opendir(usbdir);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && n < max) {
+        if (strncmp(e->d_name, base, blen) != 0 || e->d_name[blen] != ':') continue;
+        char ifdir[PATH_MAX], attr[PATH_MAX], num[16] = {0};
+        snprintf(ifdir, sizeof(ifdir), "%s/%s", usbdir, e->d_name);
+        snprintf(attr, sizeof(attr), "%s/bInterfaceClass", ifdir);
+        if (read_text_file(attr, out[n].cls, sizeof(out[n].cls)) != 0) continue;
+        snprintf(attr, sizeof(attr), "%s/bInterfaceNumber", ifdir);
+        read_text_file(attr, num, sizeof(num));
+        out[n].num = (int)strtol(num, NULL, 16);
+        iface_node(ifdir, out[n].node, sizeof(out[n].node));
+        snprintf(out[n].dir, sizeof(out[n].dir), "%s", e->d_name);
+        n++;
+    }
+    closedir(d);
+    for (int a = 0; a < n; ++a) {
+        for (int b = a + 1; b < n; ++b) {
+            if (out[b].num < out[a].num) { puck_if_t t = out[a]; out[a] = out[b]; out[b] = t; }
+        }
+    }
+    return n;
+}
+
+/* Raw (binary) sysfs read — for `descriptors` and `report_descriptor` blobs
+ * (read_text_file would trim/stop at NULs). Returns bytes read. */
+static int read_binary_file(const char *path, uint8_t *out, int max)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int total = 0, n;
+    while (total < max && (n = (int)read(fd, out + total, (size_t)(max - total))) > 0) {
+        total += n;
+    }
+    close(fd);
+    return total;
+}
+
+/* The HID report descriptor for one interface dir (<usbdir>/<dir>/<hid>/report_descriptor). */
+static int read_iface_rdesc(const char *usbdir, const char *dir, uint8_t *out, int max)
+{
+    char ifdir[300];
+    snprintf(ifdir, sizeof(ifdir), "%s/%s", usbdir, dir);
+    DIR *d = opendir(ifdir);
+    if (!d) return 0;
+    struct dirent *e;
+    int len = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char rd[400];
+        snprintf(rd, sizeof(rd), "%s/%s/report_descriptor", ifdir, e->d_name);
+        len = read_binary_file(rd, out, max);
+        if (len > 0) break;
+        len = 0;
+    }
+    closedir(d);
+    return len;
+}
+
+/* Stage 1: capture the puck's full USB enumeration once (device+config blob +
+ * each HID interface's report descriptor) and cache it in g_puck_enum. Idempotent
+ * per USB device; invalidates if the puck is gone. Returns 0 on success. */
+int puck_enum_capture(const char *vid, const char *pid)
+{
+    char usbdir[256];
+    if (puck_usb_device_dir(vid, pid, usbdir, sizeof(usbdir)) != 0) {
+        g_puck_enum.valid = 0;
+        return -1;
+    }
+    if (g_puck_enum.valid && strcmp(g_puck_enum.usbdir, usbdir) == 0) {
+        return 0;                                   /* already captured this device */
+    }
+    memset(&g_puck_enum, 0, sizeof(g_puck_enum));
+    snprintf(g_puck_enum.usbdir, sizeof(g_puck_enum.usbdir), "%s", usbdir);
+
+    char attr[300];
+    snprintf(attr, sizeof(attr), "%s/descriptors", usbdir);
+    g_puck_enum.descriptors_len = read_binary_file(attr, g_puck_enum.descriptors, PUCK_ENUM_MAX_DESC);
+    snprintf(attr, sizeof(attr), "%s/serial", usbdir);
+    read_text_file(attr, g_puck_enum.serial, sizeof(g_puck_enum.serial));
+
+    puck_if_t ifs[16];
+    int nif = puck_enumerate_ifaces(usbdir, ifs, 16);
+    for (int i = 0; i < nif && g_puck_enum.if_count < PUCK_ENUM_MAX_IF; ++i) {
+        puck_enum_if_t *de = &g_puck_enum.ifs[g_puck_enum.if_count++];
+        de->num = ifs[i].num;
+        snprintf(de->cls, sizeof(de->cls), "%s", ifs[i].cls);
+        snprintf(de->node, sizeof(de->node), "%s", ifs[i].node);
+        if (strncmp(ifs[i].cls, "03", 2) == 0) {
+            de->rdesc_len = read_iface_rdesc(usbdir, ifs[i].dir, de->rdesc, PUCK_ENUM_MAX_RDESC);
+        }
+    }
+    g_puck_enum.valid = 1;
+    log_append("puck enum: %s desc=%dB ifaces=%d serial=%s",
+               usbdir, g_puck_enum.descriptors_len, g_puck_enum.if_count, g_puck_enum.serial);
+    for (int i = 0; i < g_puck_enum.if_count; ++i) {
+        log_append("  if 1.%d cls=%s rdesc=%dB %s", g_puck_enum.ifs[i].num,
+                   g_puck_enum.ifs[i].cls, g_puck_enum.ifs[i].rdesc_len,
+                   g_puck_enum.ifs[i].node[0] ? g_puck_enum.ifs[i].node : "-");
+    }
+    return 0;
+}
+
 void enumerate_devices(scan_result_t *result)
 {
     memset(result, 0, sizeof(*result));

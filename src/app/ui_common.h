@@ -113,6 +113,44 @@ typedef struct {
     unsigned int speaker_volume_percent;
 } ui_device_settings_t;
 
+/* Puck expanded-view activity watch: one entry per HID interface (slot). The UI
+ * drains each hidraw for traffic to show connected/idle — pure activity, no byte
+ * interpretation (the TV stays blind). */
+typedef struct {
+    char node[64];       /* /dev/hidrawN */
+    int  iface;          /* USB interface number (2-5 = Controller 0-3, 6 = service) */
+    int  fd;             /* O_RDONLY|O_NONBLOCK; -1 = not watching */
+    uint64_t last_ms;    /* CLOCK_MONOTONIC ms of last traffic */
+    lv_obj_t *status;    /* row status label (rebound each render) */
+} puck_slot_t;
+
+/* One USB interface of the puck (from the device-dir sysfs walk). */
+typedef struct { int num; char cls[8]; char node[64]; char dir[32]; } puck_if_t;
+
+/* Cached puck USB enumeration — captured ONCE at physical plug (Stage 1) and
+ * forwarded verbatim to Windows at bridge plug. The enumeration is static
+ * (wireless controllers coming/going do not change it). */
+#define PUCK_ENUM_MAX_IF    12
+#define PUCK_ENUM_MAX_DESC  4096
+#define PUCK_ENUM_MAX_RDESC 1024
+typedef struct {
+    int num;
+    char cls[8];
+    char node[64];
+    int rdesc_len;
+    uint8_t rdesc[PUCK_ENUM_MAX_RDESC];
+} puck_enum_if_t;
+typedef struct {
+    int valid;
+    char usbdir[256];
+    char serial[64];
+    int descriptors_len;
+    uint8_t descriptors[PUCK_ENUM_MAX_DESC];   /* device + config + all ifaces + endpoints */
+    int if_count;
+    puck_enum_if_t ifs[PUCK_ENUM_MAX_IF];
+} puck_enum_t;
+extern puck_enum_t g_puck_enum;
+
 /* ---- global state (defined in ui_common.c) ------------------------------ */
 extern SDL_Window *g_window;
 extern SDL_Renderer *g_renderer;
@@ -131,6 +169,10 @@ extern lv_obj_t *g_haptics_value_label;
 extern lv_obj_t *g_headset_volume_value_label;
 extern lv_obj_t *g_speaker_volume_value_label;
 extern lv_obj_t *g_detail_status_label;   /* live bridging-status strip */
+extern puck_slot_t g_puck_slots[8];        /* puck expanded-view activity rows */
+extern int g_puck_slot_count;
+extern char g_puck_watch_key[96];          /* logical key whose slots we're watching */
+extern bool g_puck_watch_plugged;          /* the watched puck is bridged (fds released) */
 extern lv_obj_t *g_ds5_patch_high_value_label;
 extern lv_obj_t *g_ds5_patch_low_value_label;
 extern lv_obj_t *g_ds5_patch2_high_value_label;
@@ -211,6 +253,13 @@ logical_device_t *find_or_add_logical_device(logical_result_t *logical,
                                              const device_info_t *dev, int scan_index);
 void build_logical_devices(const scan_result_t *scan, logical_result_t *logical);
 void enumerate_devices(scan_result_t *result);
+/* Resolve the puck's USB device dir (e.g. .../usb5/5-1) via /sys/class/input ->
+ * /sys/devices (host controller derived, never hardcoded). Returns 0 on success.
+ * Enumerate its interfaces (sorted by interface number) into out[]. Shared by the
+ * expanded list (controller/service slots) and the detail panel. */
+int puck_usb_device_dir(const char *vid, const char *pid, char *out, size_t out_len);
+int puck_enumerate_ifaces(const char *usbdir, puck_if_t *out, int max);
+int puck_enum_capture(const char *vid, const char *pid);   /* Stage 1: cache enumeration */
 
 /* ---- ui_bridge.c: settings store + agent client + sessions + plug ---- */
 tv_bridge_worker_settings_t default_settings_for_item(const logical_device_t *item);

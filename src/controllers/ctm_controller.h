@@ -42,6 +42,8 @@ typedef struct {
     bool needs_host_config;   /* block for HOST_CONFIG after HELLO (DS pacing) */
     bool grab_evdev;          /* EVIOCGRAB the device's evdev nodes (BT/DS) */
     bool request_bt_mode;     /* send the Sony feature-0x05 full-BT-mode probe */
+    bool composite;           /* forward EVERY HID interface, each tagged by its IN
+                               * endpoint (puck); host plugs the whole composite. */
 
     /* Does this type claim the device? Factory tries specific types first,
      * generic last. */
@@ -80,6 +82,8 @@ typedef struct {
 ctm_controller_t *ctm_controller_create(const ctm_controller_dev_t *dev);
 int  ctm_controller_plug_in(ctm_controller_t *c, const char *host, int port);
 void ctm_controller_plug_out(ctm_controller_t *c);
+/* Composite: forwarded enumeration payload (CTMB_MSG_ENUM), sent before HELLO. */
+void ctm_controller_set_enum_payload(ctm_controller_t *c, const uint8_t *payload, int len);
 void ctm_controller_set_settings(ctm_controller_t *c, const tv_bridge_worker_settings_t *s);
 void ctm_controller_get_settings(ctm_controller_t *c, tv_bridge_worker_settings_t *out);
 void ctm_controller_get_status(ctm_controller_t *c, ctm_controller_status_t *out);
