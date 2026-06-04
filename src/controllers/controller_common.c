@@ -666,6 +666,20 @@ static int send_hello(ctm_controller_t *c, const ctmb_device_caps_t *caps,
     return rc;
 }
 
+/* Composite: pick the hidraw fd for a feature request by the interface number
+ * encoded in the high byte of request_id (set by the host). Non-composite, or no
+ * matching interface, falls back to the primary fd. */
+static int feature_fd_for(ctm_controller_t *c, uint32_t request_id)
+{
+    if (!(c->ops && c->ops->composite)) return c->hid_fd;
+    uint8_t iface = (uint8_t)(request_id >> 24);
+    if (iface == c->primary_iface) return c->hid_fd;
+    for (int i = 0; i < c->comp_count; ++i) {
+        if (c->comp[i].iface == iface) return c->comp[i].fd;
+    }
+    return c->hid_fd;
+}
+
 /* Dispatch one inbound message: OUTPUT (paced or direct write), FEATURE_GET/SET
  * (hidraw ioctl + reply), HOST_CONFIG (pacing params). When: per message
  * decoded in the session loop. */
@@ -696,8 +710,9 @@ static void handle_message(ctm_controller_t *c, ctmb_host_config_t *host_cfg,
         if (h->payload_len > 0 && h->payload_len <= MAX_REPORT) {
             uint8_t feature[MAX_REPORT];
             memcpy(feature, payload, h->payload_len);
+            int fd = feature_fd_for(c, h->request_id);
             pthread_mutex_lock(&c->hid_mutex);
-            int rc = ioctl(c->hid_fd, HIDIOCGFEATURE(h->payload_len), feature);
+            int rc = ioctl(fd, HIDIOCGFEATURE(h->payload_len), feature);
             pthread_mutex_unlock(&c->hid_mutex);
             if (rc >= 0) {
                 ok = c_send(c, CTMB_MSG_FEATURE_REPORT, CTMB_FLAG_OK,
@@ -710,8 +725,9 @@ static void handle_message(ctm_controller_t *c, ctmb_host_config_t *host_cfg,
         if (h->payload_len > 0 && h->payload_len <= MAX_REPORT) {
             uint8_t feature[MAX_REPORT];
             memcpy(feature, payload, h->payload_len);
+            int fd = feature_fd_for(c, h->request_id);
             pthread_mutex_lock(&c->hid_mutex);
-            ok = ioctl(c->hid_fd, HIDIOCSFEATURE(h->payload_len), feature) >= 0;
+            ok = ioctl(fd, HIDIOCSFEATURE(h->payload_len), feature) >= 0;
             pthread_mutex_unlock(&c->hid_mutex);
         }
         (void)c_send(c, CTMB_MSG_FEATURE_REPORT, ok ? CTMB_FLAG_OK : 0, h->request_id, NULL, 0);
