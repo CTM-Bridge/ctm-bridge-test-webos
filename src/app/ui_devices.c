@@ -4,7 +4,7 @@
 
 #define _GNU_SOURCE
 
-#include "ui_common.h"
+#include "ctm_state.h"
 #include "ctm_hid.h"   /* read_report_descriptor + interface classification */
 
 #include <dirent.h>

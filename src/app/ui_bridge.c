@@ -4,7 +4,7 @@
 
 #define _GNU_SOURCE
 
-#include "ui_common.h"
+#include "ctm_state.h"
 #include "ctm_bridge_protocol.h"
 
 #include <arpa/inet.h>
@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,19 +85,23 @@ void apply_settings_to_session(const logical_device_t *item)
 
 int run_child_wait(char *const argv[])
 {
-    pid_t pid = fork();
-    if (pid < 0) {
+    /* posix_spawn (clone/vfork semantics) instead of fork()+exec. fork() copies
+     * the parent's page tables — cheap in the small standalone app, but expensive
+     * and a recurring stall inside the large moonlight process (video buffers).
+     * The stopSniff worker calls this every 500 ms, so the fork stall was starving
+     * the bridge -> BT sniff mode (~115 Hz) + added latency. posix_spawn does not
+     * copy the address space, so its cost is independent of process size. */
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_RDWR, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_RDWR, 0);
+
+    extern char **environ;
+    pid_t pid = -1;
+    int spawn_rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawn_rc != 0) {
         return -1;
-    }
-    if (pid == 0) {
-        int nullfd = open("/dev/null", O_RDWR);
-        if (nullfd >= 0) {
-            dup2(nullfd, STDOUT_FILENO);
-            dup2(nullfd, STDERR_FILENO);
-            if (nullfd > STDERR_FILENO) close(nullfd);
-        }
-        execvp(argv[0], argv);
-        _exit(127);
     }
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) {

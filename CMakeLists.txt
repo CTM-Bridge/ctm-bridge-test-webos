@@ -108,20 +108,20 @@ else()
   target_compile_options(ctm_lvgl PRIVATE ${SDL2_CFLAGS_OTHER})
 endif()
 
-add_executable(ctm_bridge_lvgl_ui
-  src/app/ui_app.c
-  src/app/ui_common.c
+# --- Headless bridge core (no LVGL/SDL) ---------------------------------------
+# Shared state + helpers, device enumeration/classification, agent/session/plug
+# orchestration, controllers, monitor and the CTMB transport. Built as a static
+# lib so the same core can link into a host app (moonlight-tv) that owns its own
+# LVGL/SDL. NOTE: the ENet sources are still compiled in here for now (runtime
+# defaults to TCP with a NULL enet client); the ENet strip for the moonlight
+# embed is a later step.
+add_library(ctmcore STATIC
+  src/app/ctm_state.c
   src/app/ui_devices.c
   src/app/ui_bridge.c
-  src/app/ui_window_common.c
-  src/app/ui_window_generic.c
-  src/app/ui_window_ds4.c
-  src/app/ui_window_ds5.c
-  src/app/ui_window_xbox.c
-  src/app/ui_window_steam_puck.c
-  src/shared/enet_transport.c
   src/shared/ctm_hid.c
   src/shared/ctm_transport.c
+  src/shared/enet_transport.c
   src/controllers/controller_common.c
   src/controllers/controller_ds5.c
   src/controllers/controller_ds4.c
@@ -129,6 +129,26 @@ add_executable(ctm_bridge_lvgl_ui
   src/controllers/controller_steam_puck.c
   src/controllers/controller_generic.c
   src/monitor/ctm_monitor.c
+)
+target_include_directories(ctmcore PUBLIC
+  src
+  src/app
+  src/shared
+  src/controllers
+  src/monitor
+  "${ENET_ROOT}/include"
+)
+target_link_libraries(ctmcore PUBLIC pthread m ctm_enet)
+
+add_executable(ctm_bridge_lvgl_ui
+  src/app/ui_app.c
+  src/app/ui_common.c
+  src/app/ui_window_common.c
+  src/app/ui_window_generic.c
+  src/app/ui_window_ds4.c
+  src/app/ui_window_ds5.c
+  src/app/ui_window_xbox.c
+  src/app/ui_window_steam_puck.c
 )
 
 target_include_directories(ctm_bridge_lvgl_ui PRIVATE
@@ -149,8 +169,7 @@ target_link_directories(ctm_bridge_lvgl_ui PRIVATE
   ${SDL2_LIBRARY_DIRS}
 )
 target_link_libraries(ctm_bridge_lvgl_ui PRIVATE
-  pthread
-  m
+  ctmcore
   ctm_lvgl
   ctm_enet
   ${SDL2_LIBRARIES}
