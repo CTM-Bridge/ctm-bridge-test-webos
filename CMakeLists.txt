@@ -120,6 +120,7 @@ add_library(ctmcore STATIC
   src/app/ui_devices.c
   src/app/ui_bridge.c
   src/shared/ctm_hid.c
+  src/shared/ctm_hostmouse.c
   src/shared/ctm_transport.c
   src/shared/enet_transport.c
   src/controllers/controller_common.c

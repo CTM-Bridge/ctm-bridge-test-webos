@@ -6,6 +6,7 @@
 
 #include "ctm_state.h"
 #include "ctm_bridge_protocol.h"
+#include "ctm_hostmouse.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -26,7 +27,7 @@ tv_bridge_worker_settings_t default_settings_for_item(const logical_device_t *it
     memset(&settings, 0, sizeof(settings));
     settings.kind = TV_BRIDGE_KIND_HID;
     settings.audio_mode = TV_BRIDGE_AUDIO_AUTO;
-    settings.latency_ms = 96;
+    settings.latency_ms = 60;
     settings.haptics_gain_centi = 100;
     settings.headset_volume_percent = 100;
     settings.speaker_volume_percent = 100;
@@ -43,6 +44,10 @@ tv_bridge_worker_settings_t default_settings_for_item(const logical_device_t *it
     } else if (strcmp(kind, "ds4") == 0) {
         settings.kind = TV_BRIDGE_KIND_DS4;
         settings.haptics_gain_centi = 0;
+        /* ~75% of the 0x4F raw ceiling — the pad persists whatever volume was
+         * last written, so a sane audible default beats inheriting stale 0. */
+        settings.headset_volume_percent = 0x3b;
+        settings.speaker_volume_percent = 0x3b;
     }
     return settings;
 }
@@ -274,12 +279,24 @@ int session_index_for_key(const char *key)
     return -1;
 }
 
+/* TV-pointer session state lives OUTSIDE g_sessions (it is not a controller),
+ * so the port allocator must be told about its port explicitly — otherwise the
+ * first generic-HID plug reuses the pointer's port and its TCP session lands
+ * on the pointer's listener (agent bridge waits forever, device never
+ * enumerates on the host). */
+static bool g_tv_pointer_active;
+static char g_tv_pointer_busid[32];
+static int g_tv_pointer_port;
+
 int next_bridge_port(void)
 {
     int port = CTM_BRIDGE_BASE_PORT;
     for (;;) {
         bool used = false;
-        for (int i = 0; i < g_session_count; ++i) {
+        if (g_tv_pointer_active && port == g_tv_pointer_port) {
+            used = true;
+        }
+        for (int i = 0; !used && i < g_session_count; ++i) {
             if (g_sessions[i].port == port) {
                 used = true;
                 break;
@@ -352,8 +369,62 @@ void stop_session(const char *key)
     g_session_count--;
 }
 
+/* --- TV pointer -> host mouse (synthetic device; no hidraw) ---------------
+ * Tracked separately from g_sessions (which is controller-typed): our own
+ * BRIDGE_START/STOP around the ctm_hostmouse synthesizer. Kind MUST be "hid":
+ * the agent whitelists BRIDGE_START kinds and only "hid" reaches the "auto"
+ * dynamic-profile path that builds the device from the descriptor the
+ * synthesizer sends in HELLO (unknown kinds are rejected, not auto-routed).
+ * State (g_tv_pointer_active/busid/port) is declared above next_bridge_port,
+ * which must skip the pointer's port. */
+
+bool ctm_tv_pointer_plug(void)
+{
+    if (g_tv_pointer_active) return true;
+    if (!g_agent_online && !discover_agent_once()) {
+        log_append("TV pointer: Windows agent not found");
+        return false;
+    }
+    static unsigned seq;
+    int port = next_bridge_port();
+    snprintf(g_tv_pointer_busid, sizeof(g_tv_pointer_busid), "ctm-mouse-%u", ++seq);
+    char cmd[160], response[256];
+    snprintf(cmd, sizeof(cmd), "BRIDGE_START hid %d %s", port, g_tv_pointer_busid);
+    if (send_agent_command(cmd, response, sizeof(response)) != 0) {
+        log_append("TV pointer: agent bridge start failed: %s", response);
+        return false;
+    }
+    if (ctm_hostmouse_plug(g_agent_host, port) != 0) {
+        log_append("TV pointer: synthesizer start failed");
+        snprintf(cmd, sizeof(cmd), "BRIDGE_STOP %s", g_tv_pointer_busid);
+        (void)send_agent_command(cmd, response, sizeof(response));
+        return false;
+    }
+    g_tv_pointer_port = port;
+    g_tv_pointer_active = true;
+    log_append("TV pointer bridged to host (busid=%s port=%d)", g_tv_pointer_busid, port);
+    return true;
+}
+
+void ctm_tv_pointer_unplug(void)
+{
+    if (!g_tv_pointer_active) return;
+    ctm_hostmouse_unplug();
+    char cmd[160], response[256];
+    snprintf(cmd, sizeof(cmd), "BRIDGE_STOP %s", g_tv_pointer_busid);
+    (void)send_agent_command(cmd, response, sizeof(response));
+    g_tv_pointer_active = false;
+    log_append("TV pointer released; control returned to TV");
+}
+
+bool ctm_tv_pointer_active(void)
+{
+    return g_tv_pointer_active;
+}
+
 void release_local_sessions_on_exit(void)
 {
+    ctm_tv_pointer_unplug();
     for (int i = 0; i < g_session_count; ++i) {
         if (g_sessions[i].controller) {
             ctm_controller_plug_out(g_sessions[i].controller);
@@ -494,6 +565,16 @@ static bool plug_in_scan_index(logical_device_t *item, int scan_index, const cha
     log_append("controller started kind=%s node=%s busid=%s host=%s port=%d",
                kind, dev->node, busid, g_agent_host, port);
     return true;
+}
+
+/* The TV's own Magic Remote (e.g. "LGE MR24"): its row IS the TV-pointer
+ * bridge. The raw hidraw relay would forward the LG-vendor descriptor that
+ * Windows rejects (code 10), so plug/unplug of this row must drive the
+ * ctm_hostmouse synthesizer instead — see plug_button_cb/auto_plug_devices. */
+bool item_is_tv_remote(const logical_device_t *item)
+{
+    if (!item) return false;
+    return strncmp(item->name, "LGE ", 4) == 0 || strstr(item->name, "MR2") != NULL;
 }
 
 /* Plug the whole device using its first hidraw node (the default). When: the
