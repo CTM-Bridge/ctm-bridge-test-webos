@@ -1,4 +1,14 @@
-# CTM Bridge Test
+# CTM Bridge Test — bridge core
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/ciprianteodormisaila)
+
+> **This repo is the CTM bridge core** consumed by the
+> [aurora-tv](https://github.com/CTM-Bridge/aurora-tv) and
+> [moonlight-tv](https://github.com/CTM-Bridge/moonlight-tv) forks: their
+> embedded `ctmbridge` static lib compiles these sources directly. To build
+> either fork, clone this repo **as a sibling directory** named
+> `ctm-bridge-test-webos` (the forks' CMake default), or point
+> `-DCTM_BRIDGE_DIR=<path>` at it.
 
 Native webOS POC app for the CTM TCP bridge.
 
